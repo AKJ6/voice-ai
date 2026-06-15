@@ -1,7 +1,30 @@
+import os
+
 import torch
 
 from .base import Transcriber
+from .segments import group_into_phrases
 from .vad import speech_span
+
+
+def _resolve_device(device: str | None) -> str:
+    """Pick the torch device for Whisper.
+
+    Precedence: explicit ``device`` arg, then the ``WHISPER_DEVICE`` env var,
+    then auto-detect. Accepts ``auto`` / ``cpu`` / ``gpu`` / ``cuda`` /
+    ``cuda:N``. A GPU request with no CUDA available warns and falls back to CPU.
+    """
+    choice = (device or os.environ.get("WHISPER_DEVICE") or "auto").strip().lower()
+    if choice in ("auto", ""):
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if choice in ("cpu", "-1"):
+        return "cpu"
+    if choice in ("gpu", "cuda"):
+        choice = "cuda:0"
+    if choice.startswith("cuda") and not torch.cuda.is_available():
+        print(f"[whisper] requested '{choice}' but no CUDA available; using CPU")
+        return "cpu"
+    return choice
 
 
 def _clamp_to_speech(
@@ -33,8 +56,24 @@ def _clamp_to_speech(
 class WhisperTranscriber(Transcriber):
     """HuggingFace Whisper model loaded via the transformers ASR pipeline."""
 
-    def __init__(self, model_path: str):
+    def __init__(
+        self,
+        model_path: str,
+        chunk_length_s: int = 30,
+        batch_size: int = 8,
+        device: str | None = None,
+    ):
         self.model_path = model_path
+        # Device switch: None -> WHISPER_DEVICE env var -> auto-detect. Pass
+        # "cpu" or "cuda"/"cuda:0" to force one. Resolved lazily in load().
+        self.device = device
+        # Whisper's receptive field is 30 s. Handing it a longer clip in one shot
+        # triggers sequential long-form decoding, which on a tiny model loops and
+        # hallucinates (endless repeated phrases). Instead we make the pipeline
+        # split the audio into ~30 s windows and transcribe each independently —
+        # the batch-API equivalent of the 30 s queue in wisper-test.py.
+        self.chunk_length_s = chunk_length_s
+        self.batch_size = batch_size
         self._pipe = None
 
     def load(self) -> None:
@@ -43,7 +82,8 @@ class WhisperTranscriber(Transcriber):
 
         from transformers import pipeline
 
-        device = "cuda:0" if torch.cuda.is_available() else -1
+        device = _resolve_device(self.device)
+        print(f"[whisper] loading '{self.model_path}' on {device}")
         self._pipe = pipeline(
             "automatic-speech-recognition",
             model=self.model_path,
@@ -57,7 +97,12 @@ class WhisperTranscriber(Transcriber):
         if language:
             generate_kwargs["language"] = language
 
-        result = self._pipe(audio_path, generate_kwargs=generate_kwargs)
+        result = self._pipe(
+            audio_path,
+            generate_kwargs=generate_kwargs,
+            chunk_length_s=self.chunk_length_s,
+            batch_size=self.batch_size,
+        )
         return result["text"].strip()
 
     def transcribe_segments(self, audio_path: str, language: str | None = None) -> dict:
@@ -76,6 +121,8 @@ class WhisperTranscriber(Transcriber):
             audio_path,
             generate_kwargs=generate_kwargs,
             return_timestamps="word",
+            chunk_length_s=self.chunk_length_s,
+            batch_size=self.batch_size,
         )
 
         segments = []
@@ -92,5 +139,8 @@ class WhisperTranscriber(Transcriber):
         # Whisper's word times drift at the edges; bound them to where VAD says
         # there is actually speech so the first word doesn't start at 0.0.
         segments = _clamp_to_speech(segments, speech_span(audio_path))
+
+        # Merge the per-word segments into phrase-level ones (split on pauses).
+        segments = group_into_phrases(segments)
 
         return {"text": result["text"].strip(), "segments": segments}

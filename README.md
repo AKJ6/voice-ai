@@ -14,18 +14,23 @@ change.
   (e.g. a basketball whistle) that Whisper would otherwise hallucinate as text.
 - **Combined analysis** — `POST /analyze` runs transcription **and** whistle
   detection on one upload, concurrently and independently.
-- **Timestamps** — every transcribed segment and every whistle blow is tagged
-  with the time (in seconds) at which it occurs.
+- **Phrase-level timestamps** — every backend returns one timestamped segment
+  per spoken **phrase** (words are grouped and split on pauses), and every
+  whistle blow is tagged with the time (in seconds) at which it occurs.
 - **VAD speech-gating** — a cheap voice-activity check runs first; if the upload
   has no speech, the transcription models/APIs are **skipped entirely** (no GPU
   inference, no paid cloud calls). VAD also bounds Whisper's word timestamps to
   where speech actually is, so the first word no longer starts at `0.0`.
+- **Long-audio safe** — Whisper transcribes in **30 s windows** (`chunk_length_s`)
+  so long clips don't trigger the sequential long-form decoder, which loops and
+  hallucinates on a tiny model.
 - **Local or cloud transcription** — run Whisper locally, or send audio to a
   hosted STT (no GPU/weights needed): Cartesia's `ink-whisper` (`model=cartesia`)
   or Deepgram's `nova-3` (`model=deepgram`).
 - **Pluggable models & detectors** — pick one per request; both are discovered
   from registries and loaded lazily.
-- **GPU aware** — uses `cuda:0` when a GPU is available, otherwise CPU.
+- **CPU or GPU** — Whisper's compute device is a switch (`WHISPER_DEVICE`):
+  auto-detect by default, or force `cpu` / `cuda:0`.
 - **Self-documenting** — interactive API docs at `/docs` (Swagger UI).
 
 ## Architecture
@@ -98,6 +103,7 @@ transcription/
   cartesia.py              CartesiaTranscriber — Cartesia hosted STT (cloud)
   deepgram.py              DeepgramTranscriber — Deepgram hosted STT (cloud)
   vad.py                   energy VAD — speech onset/offset (no weights)
+  segments.py              group word timestamps into phrase-level segments
   whistle.py               WhistleDetector — FFT whistle detection (no weights)
   registry.py              name -> Transcriber / Detector maps (lazy + cached)
 model/
@@ -135,6 +141,37 @@ deepgram-api="<your-deepgram-key>"
 
 As with Cartesia, the local `whisper-tiny` model works without it; only requests
 using `model=deepgram` will error.
+
+### Whisper compute device (CPU / GPU)
+
+Local Whisper can run on the CPU or an NVIDIA GPU. Choose with the
+`WHISPER_DEVICE` entry in `.env` (also loaded at startup):
+
+```dotenv
+# auto | cpu | cuda | cuda:0
+WHISPER_DEVICE="cpu"
+```
+
+| Value | Meaning |
+|-------|---------|
+| `auto` (default) | use the GPU if CUDA is available, otherwise the CPU |
+| `cpu` | force CPU — works on any machine, no GPU needed |
+| `cuda` / `cuda:0` | force the **first** NVIDIA GPU |
+| `cuda:1`, `cuda:2`, … | force a **specific** GPU by index |
+
+**What is `cuda:0`?** CUDA is NVIDIA's GPU compute platform, and `cuda:N` names
+*which* GPU to run on — `cuda:0` is the first GPU in the machine, `cuda:1` the
+second, and so on (the `:0` is just the device index, counting from zero). `cpu`
+runs the model on the processor instead. On a single-GPU machine you'll only
+ever use `cuda:0`.
+
+Precedence is **constructor arg → `WHISPER_DEVICE` → auto-detect**. If you ask
+for a GPU but none is present, it logs a warning and falls back to CPU instead
+of crashing. The chosen device is printed on first load, e.g.
+`[whisper] loading './model/whisper-tiny' on cpu`. The device only applies to
+the **local** Whisper model; Cartesia and Deepgram run on their own cloud
+hardware. Whisper loads lazily, so set this **before** the first transcription
+request (a server restart re-reads `.env`).
 
 ## Running
 
@@ -207,12 +244,10 @@ curl -F "file=@recording.wav" \
 { "model": "cartesia", "language": "english", "text": "Hey how are you doing?" }
 ```
 
-The same `model=cartesia` works on `/analyze`. Cartesia returns **word-level**
-timestamps, so each word becomes its own entry in `transcription.segments`.
-`whisper-tiny` also returns word-level segments now (see
-[VAD & timestamps](#vad-resource-gating--timestamp-bounding)), but its word
-boundaries are approximate. Language hints accept full names (`english`) or ISO
-codes (`en`).
+The same `model=cartesia` works on `/analyze`. Cartesia returns word-level
+timestamps internally, which are then grouped into **phrase-level**
+`transcription.segments` (see [Phrase-level segments](#phrase-level-segments)).
+Language hints accept full names (`english`) or ISO codes (`en`).
 
 ### Cloud transcription with Deepgram
 
@@ -232,10 +267,11 @@ curl -F "file=@recording.wav" \
 { "model": "deepgram", "language": "english", "text": "Hey how are you doing?" }
 ```
 
-`model=deepgram` works on `/analyze` too. Deepgram also returns **word-level**
-timestamps (smart-formatted, punctuated), so each word becomes its own entry in
-`transcription.segments`. Language hints accept full names (`english`) or ISO
-codes (`en`).
+`model=deepgram` works on `/analyze` too. Deepgram returns smart-formatted,
+punctuated word-level timestamps internally, which are grouped into
+**phrase-level** `transcription.segments` (see
+[Phrase-level segments](#phrase-level-segments)). Language hints accept full
+names (`english`) or ISO codes (`en`).
 
 ## VAD: resource-gating & timestamp bounding
 
@@ -285,6 +321,42 @@ treat quieter audio as silence (more aggressive gating/trimming); raise it to
 keep faint speech. `speech_intervals()` returns each speech region, while
 `speech_span()` returns the overall `(onset, offset)` used for gating and
 clamping.
+
+## Phrase-level segments
+
+All three backends produce **word-level** timestamps internally, but a timestamp
+per word is noisy to consume. So `transcription/segments.py` groups consecutive
+words into **phrases**: words spoken back-to-back share one segment, and a new
+segment begins only when the silence between two words exceeds a pause
+threshold. Each `transcription.segments` entry is therefore one phrase with a
+single `start`/`end`:
+
+```json
+"segments": [
+  { "start": 9.76,  "end": 11.36, "text": "So stall the game." },
+  { "start": 16.95, "end": 17.90, "text": "Hey." },
+  { "start": 19.19, "end": 20.55, "text": "How are you doing?" }
+]
+```
+
+**Tuning:** the pause threshold is `PHRASE_GAP_S` in `segments.py` (default
+`0.7` seconds). Lower it to split into shorter phrases; raise it to merge across
+longer pauses (e.g. `1.5` keeps `"Hey."` and `"How are you doing?"` as one
+segment). `whisper-tiny`'s interior word boundaries are approximate, so its
+phrase splits are rougher than the cloud backends'.
+
+## Long audio & Whisper (the 30 s window)
+
+Whisper's receptive field is **30 seconds**. Handing the local model a longer
+clip in one shot triggers the transformers pipeline's *sequential long-form*
+decoder, which on `whisper-tiny` gets stuck in a generation loop and emits the
+same phrase endlessly (`"so stop, so stop, so stop…"`). To avoid that,
+`WhisperTranscriber` sets `chunk_length_s=30`: the audio is split into ~30 s
+windows, each transcribed independently and stitched back with correct
+timestamps — the batch equivalent of feeding Whisper a rolling 30 s buffer.
+This bounds the damage to one window, though a single very repetitive window can
+still confuse a tiny model; a larger Whisper model transcribes each window more
+accurately.
 
 ## Detecting sounds (e.g. a whistle) vs. transcribing speech
 
@@ -374,23 +446,19 @@ Results are keyed by model name under `transcriptions`:
     "cartesia": {
       "text": "Hey how are you doing?",
       "segments": [
-        { "start": 0.80, "end": 1.06, "text": "Hey" },
-        { "start": 1.06, "end": 1.32, "text": "how" }
+        { "start": 0.80, "end": 2.42, "text": "Hey how are you doing?" }
       ]
     },
     "deepgram": {
       "text": "Hey, how are you doing?",
       "segments": [
-        { "start": 0.80, "end": 1.04, "text": "Hey," },
-        { "start": 1.04, "end": 1.30, "text": "how" }
+        { "start": 0.80, "end": 2.16, "text": "Hey, how are you doing?" }
       ]
     },
     "whisper-tiny": {
       "text": "Hey, how are you doing?",
       "segments": [
-        { "start": 0.80, "end": 1.40, "text": "Hey," },
-        { "start": 1.40, "end": 1.64, "text": "are" },
-        { "start": 1.76, "end": 2.40, "text": "doing?" }
+        { "start": 0.80, "end": 2.40, "text": "Hey, how are you doing?" }
       ]
     }
   },
@@ -468,6 +536,10 @@ the Audio Spectrogram Transformer) behind the same `detect()` interface.
   immediately.
 - Timestamps are in seconds from the start of the clip. Whisper emits word-level
   times from attention (approximate on `whisper-tiny`, then VAD-clamped to the
-  speech window), Cartesia/Deepgram return their own word-level times, and
-  whistle event times come directly from the spectrogram frames.
+  speech window), Cartesia/Deepgram return their own word-level times — and all
+  three are then grouped into phrase-level `segments`. Whistle event times come
+  directly from the spectrogram frames.
+- Local Whisper runs on CPU or GPU via `WHISPER_DEVICE` (see
+  [Whisper compute device](#whisper-compute-device-cpu--gpu)) and transcribes in
+  30 s windows so long clips don't trigger long-form hallucination loops.
 ```

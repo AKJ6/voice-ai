@@ -3,6 +3,7 @@ import os
 import requests
 
 from .base import Transcriber
+from .segments import group_into_phrases
 
 # Cartesia hosted batch speech-to-text. Unlike WhisperTranscriber this loads no
 # local weights — it uploads the audio to Cartesia and returns the transcript.
@@ -86,10 +87,10 @@ class CartesiaTranscriber(Transcriber):
         return (self._post(audio_path, language).get("text") or "").strip()
 
     def transcribe_segments(self, audio_path: str, language: str | None = None) -> dict:
-        # Cartesia returns word-level timestamps; surface each word as a segment
-        # so the response matches the Whisper transcriber's shape.
+        # Cartesia returns word-level timestamps; group the words into
+        # phrase-level segments (one timestamp per spoken phrase, split on pauses).
         result = self._post(audio_path, language, word_timestamps=True)
-        segments = [
+        words = [
             {
                 "start": word.get("start"),
                 "end": word.get("end"),
@@ -97,4 +98,7 @@ class CartesiaTranscriber(Transcriber):
             }
             for word in result.get("words", [])
         ]
-        return {"text": (result.get("text") or "").strip(), "segments": segments}
+        return {
+            "text": (result.get("text") or "").strip(),
+            "segments": group_into_phrases(words),
+        }

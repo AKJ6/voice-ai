@@ -3,6 +3,7 @@ import os
 import requests
 
 from .base import Transcriber
+from .segments import group_into_phrases
 
 # Deepgram hosted batch speech-to-text. Like CartesiaTranscriber this loads no
 # local weights — it uploads the audio to Deepgram and returns the transcript.
@@ -94,10 +95,10 @@ class DeepgramTranscriber(Transcriber):
         return (alt.get("transcript") or "").strip()
 
     def transcribe_segments(self, audio_path: str, language: str | None = None) -> dict:
-        # Deepgram returns word-level timestamps; surface each word as a segment
-        # so the response matches the Whisper/Cartesia transcriber shape.
+        # Deepgram returns word-level timestamps; group the words into
+        # phrase-level segments (one timestamp per spoken phrase, split on pauses).
         alt = self._alternative(self._post(audio_path, language))
-        segments = [
+        words = [
             {
                 "start": word.get("start"),
                 "end": word.get("end"),
@@ -105,4 +106,7 @@ class DeepgramTranscriber(Transcriber):
             }
             for word in alt.get("words", [])
         ]
-        return {"text": (alt.get("transcript") or "").strip(), "segments": segments}
+        return {
+            "text": (alt.get("transcript") or "").strip(),
+            "segments": group_into_phrases(words),
+        }
