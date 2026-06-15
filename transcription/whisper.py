@@ -3,8 +3,11 @@ import os
 import torch
 
 from .base import Transcriber
-from .segments import group_into_phrases
-from .vad import speech_span
+from .vad import speech_intervals
+
+# Whisper's input is 16 kHz mono; we decode in 30 s windows (its receptive field).
+TARGET_SR = 16000
+CHUNK_SECONDS = 30
 
 
 def _resolve_device(device: str | None) -> str:
@@ -25,32 +28,6 @@ def _resolve_device(device: str | None) -> str:
         print(f"[whisper] requested '{choice}' but no CUDA available; using CPU")
         return "cpu"
     return choice
-
-
-def _clamp_to_speech(
-    segments: list[dict], span: tuple[float, float] | None
-) -> list[dict]:
-    """Bound each word's start/end to the VAD speech window ``[onset, offset]``.
-
-    Whisper-tiny pins the first word to 0.0 (leading silence isn't trimmed) and
-    overshoots the last word past the real audio. VAD knows where speech actually
-    is, so we clip every word time into that window — the first word can't begin
-    before the onset, nothing can run past the offset — while leaving the
-    (roughly correct) interior boundaries untouched.
-    """
-    if not span:
-        return segments
-    onset, offset = span
-    for seg in segments:
-        start, end = seg.get("start"), seg.get("end")
-        if start is not None:
-            seg["start"] = round(min(max(start, onset), offset), 3)
-        if end is not None:
-            seg["end"] = round(min(max(end, onset), offset), 3)
-        # A clamp can collapse a garbage word to zero width; keep end >= start.
-        if seg.get("start") is not None and seg.get("end") is not None:
-            seg["end"] = max(seg["end"], seg["start"])
-    return segments
 
 
 class WhisperTranscriber(Transcriber):
@@ -90,12 +67,22 @@ class WhisperTranscriber(Transcriber):
             device=device,
         )
 
+    def _generate_kwargs(self, language: str | None) -> dict:
+        """Decoding options shared by both transcribe paths.
+
+        ``no_repeat_ngram_size`` guards against whisper-tiny's tendency to loop
+        on repetitive/noisy audio ("so stop, so stop, so stop…"). Forbidding any
+        3-gram from repeating breaks the loop without affecting normal speech.
+        """
+        generate_kwargs = {"task": "transcribe", "no_repeat_ngram_size": 3}
+        if language:
+            generate_kwargs["language"] = language
+        return generate_kwargs
+
     def transcribe(self, audio_path: str, language: str | None = None) -> str:
         self.load()
 
-        generate_kwargs = {"task": "transcribe"}
-        if language:
-            generate_kwargs["language"] = language
+        generate_kwargs = self._generate_kwargs(language)
 
         result = self._pipe(
             audio_path,
@@ -106,41 +93,64 @@ class WhisperTranscriber(Transcriber):
         return result["text"].strip()
 
     def transcribe_segments(self, audio_path: str, language: str | None = None) -> dict:
+        """Transcribe with timestamps, but let **VAD** own all the timing.
+
+        We deliberately do *not* ask Whisper for timestamps. Requesting them
+        (``return_timestamps``) makes whisper-tiny hallucinate badly — it invents
+        words like "applause"/"snorkey" and loops — because it has to interleave
+        timestamp tokens with the text. Whisper's only job here is the words.
+
+        So instead: walk the audio in 30 s windows, transcribe each window for
+        clean text (exactly the no-timestamp decode that wisper-test.py uses),
+        and take each segment's start/end from the VAD speech regions that fall
+        inside that window. Silent windows have no speech regions, so they are
+        skipped entirely (no audio handed to Whisper, nothing to hallucinate on).
+
+        The segments are coarser than word-level (one per 30 s speech window),
+        but the text is clean. We decode the *whole* window rather than each tiny
+        VAD interval on purpose: whisper-tiny needs the surrounding context — fed
+        an isolated 1 s clip it hallucinates ("Thank you.", "It's so cold.").
+        """
         self.load()
 
-        generate_kwargs = {"task": "transcribe"}
-        if language:
-            generate_kwargs["language"] = language
+        import numpy as np
+        import librosa
 
-        # return_timestamps="word" makes the pipeline align each word to the
-        # audio (via cross-attention + DTW) and emit one chunk per word, so the
-        # segments match the word-level shape Cartesia/Deepgram return. Note:
-        # whisper-tiny's alignment is only approximate — a larger model gives
-        # tighter word times.
-        result = self._pipe(
-            audio_path,
-            generate_kwargs=generate_kwargs,
-            return_timestamps="word",
-            chunk_length_s=self.chunk_length_s,
-            batch_size=self.batch_size,
-        )
+        generate_kwargs = self._generate_kwargs(language)
 
+        # Decode at the model's native 16 kHz, mono.
+        audio, _ = librosa.load(audio_path, sr=TARGET_SR, mono=True)
+        # Speech regions (start, end in seconds) — these become the timestamps.
+        intervals = speech_intervals(audio_path, sr=TARGET_SR)
+
+        window = CHUNK_SECONDS * TARGET_SR
         segments = []
-        for chunk in result.get("chunks", []):
-            start, end = chunk.get("timestamp") or (None, None)
+        for start in range(0, len(audio), window):
+            end = min(start + window, len(audio))
+            win_start, win_end = start / TARGET_SR, end / TARGET_SR
+
+            # Speech regions overlapping this window, clipped to its bounds.
+            speech = [
+                (max(s, win_start), min(e, win_end))
+                for s, e in intervals
+                if e > win_start and s < win_end
+            ]
+            if not speech:
+                continue  # silent window — skip, don't let Whisper hallucinate
+
+            text = self._pipe(
+                audio[start:end], generate_kwargs=generate_kwargs
+            )["text"].strip()
+            if not text:
+                continue
+
             segments.append(
                 {
-                    "start": start,
-                    "end": end,
-                    "text": chunk.get("text", "").strip(),
+                    "start": round(speech[0][0], 3),
+                    "end": round(speech[-1][1], 3),
+                    "text": text,
                 }
             )
 
-        # Whisper's word times drift at the edges; bound them to where VAD says
-        # there is actually speech so the first word doesn't start at 0.0.
-        segments = _clamp_to_speech(segments, speech_span(audio_path))
-
-        # Merge the per-word segments into phrase-level ones (split on pauses).
-        segments = group_into_phrases(segments)
-
-        return {"text": result["text"].strip(), "segments": segments}
+        full_text = " ".join(seg["text"] for seg in segments)
+        return {"text": full_text, "segments": segments}

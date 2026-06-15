@@ -14,16 +14,19 @@ change.
   (e.g. a basketball whistle) that Whisper would otherwise hallucinate as text.
 - **Combined analysis** — `POST /analyze` runs transcription **and** whistle
   detection on one upload, concurrently and independently.
-- **Phrase-level timestamps** — every backend returns one timestamped segment
-  per spoken **phrase** (words are grouped and split on pauses), and every
-  whistle blow is tagged with the time (in seconds) at which it occurs.
+- **Timestamped segments** — every backend returns timestamped `segments`, and
+  every whistle blow is tagged with the time (in seconds) at which it occurs.
+  Cartesia/Deepgram emit word-level times that are grouped into **phrases**;
+  `whisper-tiny` segments are **VAD-timed 30 s windows** (see below).
 - **VAD speech-gating** — a cheap voice-activity check runs first; if the upload
   has no speech, the transcription models/APIs are **skipped entirely** (no GPU
-  inference, no paid cloud calls). VAD also bounds Whisper's word timestamps to
-  where speech actually is, so the first word no longer starts at `0.0`.
-- **Long-audio safe** — Whisper transcribes in **30 s windows** (`chunk_length_s`)
-  so long clips don't trigger the sequential long-form decoder, which loops and
-  hallucinates on a tiny model.
+  inference, no paid cloud calls). VAD also **provides Whisper's timestamps**:
+  Whisper is asked only for text, and the segment start/end come from the VAD
+  speech regions (asking `whisper-tiny` for its own timestamps makes it
+  hallucinate — see [VAD](#vad-resource-gating--whisper-timestamps)).
+- **Long-audio safe** — Whisper transcribes in **30 s windows** so long clips
+  don't trigger the sequential long-form decoder, which loops and hallucinates
+  on a tiny model.
 - **Local or cloud transcription** — run Whisper locally, or send audio to a
   hosted STT (no GPU/weights needed): Cartesia's `ink-whisper` (`model=cartesia`)
   or Deepgram's `nova-3` (`model=deepgram`).
@@ -226,7 +229,7 @@ Multipart form fields:
 Example:
 
 ```bash
-curl -F "file=@basketball-whistle.mp3" \
+curl -F "file=@output.wav" \
      -F "language=english" \
      http://localhost:8000/transcribe
 ```
@@ -268,7 +271,7 @@ and requires the `deepgram-api` key in `.env` (see
 [Setup](#deepgram-api-key-for-cloud-stt)).
 
 ```bash
-curl -F "file=@recording.wav" \
+curl -F "file=@output.wav" \
      -F "model=deepgram" \
      -F "language=english" \
      http://localhost:8000/transcribe
@@ -284,7 +287,7 @@ punctuated word-level timestamps internally, which are grouped into
 [Phrase-level segments](#phrase-level-segments)). Language hints accept full
 names (`english`) or ISO codes (`en`).
 
-## VAD: resource-gating & timestamp bounding
+## VAD: resource-gating & Whisper timestamps
 
 A lightweight **voice-activity detector** (`transcription/vad.py`) runs before
 transcription. It's pure signal processing — `librosa` energy thresholding, no
@@ -314,33 +317,38 @@ runs** (a whistle is a non-speech sound, so it isn't gated):
 }
 ```
 
-**2. Bound Whisper's word timestamps.** Whisper predicts word times from its own
-attention, and on `whisper-tiny` those drift at the edges — the first word gets
-pinned to `0.0` (leading silence isn't trimmed) and the last word overshoots
-past the real audio. VAD knows where speech actually starts and ends, so each
-word's `start`/`end` is **clipped into that speech window**. This is why
-`whisper-tiny`'s first word starts at the true onset instead of `0.0`.
+**2. Provide Whisper's timestamps.** `whisper-tiny` is **not** asked for its own
+timestamps. Requesting them (`return_timestamps`) forces the model to interleave
+timestamp tokens with the text, and on this tiny model that wrecks the output —
+it invents words (`"applause"`, `"snorkey"`) and loops. So in
+`transcribe_segments` Whisper's only job is the **words**: each 30 s window is
+decoded with no timestamps (the clean decode), and the segment's `start`/`end`
+come straight from the **VAD speech regions** inside that window. Silent windows
+have no speech regions and are skipped — no audio reaches Whisper, so it has
+nothing to hallucinate on.
 
-> VAD only knows *where speech is*, not *which word is where* — it cannot split a
-> continuous phrase into individual words. So it fixes the **edges** of Whisper's
-> word times; the **interior** word boundaries remain `whisper-tiny`'s
-> approximate guesses. For tighter word boundaries, use a larger Whisper model or
-> a forced-alignment tool (e.g. WhisperX).
+> This makes `whisper-tiny` segments **coarser** — one per 30 s speech window,
+> not per word — but the text stays clean. The window is decoded as a whole on
+> purpose: fed an isolated 1–2 s VAD interval, `whisper-tiny` loses context and
+> hallucinates (`"Thank you."`, `"It's so cold."`). For finer, reliable
+> per-phrase Whisper timestamps, use a larger model (`whisper-base`/`small`),
+> which tolerates both short clips and timestamp requests. Cartesia/Deepgram keep
+> their word-level → phrase segments regardless.
 
 **Tuning:** `vad.py` exposes a `top_db` threshold (default `30`). Lower it to
-treat quieter audio as silence (more aggressive gating/trimming); raise it to
-keep faint speech. `speech_intervals()` returns each speech region, while
-`speech_span()` returns the overall `(onset, offset)` used for gating and
-clamping.
+treat quieter audio as silence (more aggressive gating); raise it to keep faint
+speech. `speech_intervals()` returns each speech region (these become Whisper's
+segment times), while `speech_span()` returns the overall `(onset, offset)` used
+for the speech gate.
 
 ## Phrase-level segments
 
-All three backends produce **word-level** timestamps internally, but a timestamp
-per word is noisy to consume. So `transcription/segments.py` groups consecutive
-words into **phrases**: words spoken back-to-back share one segment, and a new
-segment begins only when the silence between two words exceeds a pause
-threshold. Each `transcription.segments` entry is therefore one phrase with a
-single `start`/`end`:
+The **cloud** backends (Cartesia, Deepgram) produce **word-level** timestamps
+internally, but a timestamp per word is noisy to consume. So
+`transcription/segments.py` groups consecutive words into **phrases**: words
+spoken back-to-back share one segment, and a new segment begins only when the
+silence between two words exceeds a pause threshold. Each `transcription.segments`
+entry is therefore one phrase with a single `start`/`end`:
 
 ```json
 "segments": [
@@ -353,21 +361,29 @@ single `start`/`end`:
 **Tuning:** the pause threshold is `PHRASE_GAP_S` in `segments.py` (default
 `0.7` seconds). Lower it to split into shorter phrases; raise it to merge across
 longer pauses (e.g. `1.5` keeps `"Hey."` and `"How are you doing?"` as one
-segment). `whisper-tiny`'s interior word boundaries are approximate, so its
-phrase splits are rougher than the cloud backends'.
+segment). This grouping applies to the **cloud** backends only —
+`whisper-tiny` segments are VAD-timed 30 s windows (see
+[VAD](#vad-resource-gating--whisper-timestamps)), not word-grouped phrases.
 
 ## Long audio & Whisper (the 30 s window)
 
 Whisper's receptive field is **30 seconds**. Handing the local model a longer
 clip in one shot triggers the transformers pipeline's *sequential long-form*
 decoder, which on `whisper-tiny` gets stuck in a generation loop and emits the
-same phrase endlessly (`"so stop, so stop, so stop…"`). To avoid that,
-`WhisperTranscriber` sets `chunk_length_s=30`: the audio is split into ~30 s
-windows, each transcribed independently and stitched back with correct
-timestamps — the batch equivalent of feeding Whisper a rolling 30 s buffer.
-This bounds the damage to one window, though a single very repetitive window can
-still confuse a tiny model; a larger Whisper model transcribes each window more
-accurately.
+same phrase endlessly (`"so stop, so stop, so stop…"`). So both paths keep
+Whisper to 30 s windows:
+
+- **`transcribe`** (plain text) sets `chunk_length_s=30`, letting the pipeline
+  split, batch, and stitch the windows.
+- **`transcribe_segments`** walks the audio in 30 s windows itself and decodes
+  each one independently — no `chunk_length_s`, no `return_timestamps` — so the
+  text stays clean and the timestamps come from VAD (see
+  [VAD](#vad-resource-gating--whisper-timestamps)).
+
+As a belt-and-suspenders, decoding also sets `no_repeat_ngram_size=3`, which
+forbids any 3-word sequence from repeating and breaks the loop even within a
+single repetitive window. A larger Whisper model transcribes each window more
+accurately still.
 
 ## Detecting sounds (e.g. a whistle) vs. transcribing speech
 
@@ -396,7 +412,7 @@ enough.
 | `detector` | string | no       | Detector name (see `/detectors`). Default `whistle`. |
 
 ```bash
-curl -F "file=@basketball-whistle.mp3" \
+curl -F "file=@output.wav" \
      http://localhost:8000/detect
 ```
 
@@ -441,7 +457,7 @@ Multipart form fields:
 Run every model (no `model` field):
 
 ```bash
-curl -F "file=@recording.wav" \
+curl -F "file=@output.wav" \
      -F "language=english" \
      http://localhost:8000/analyze
 ```
@@ -545,11 +561,11 @@ the Audio Spectrogram Transformer) behind the same `detect()` interface.
 - Models load lazily on first use and stay cached in memory for subsequent
   requests. The whistle detector and VAD have no weights, so they are ready
   immediately.
-- Timestamps are in seconds from the start of the clip. Whisper emits word-level
-  times from attention (approximate on `whisper-tiny`, then VAD-clamped to the
-  speech window), Cartesia/Deepgram return their own word-level times — and all
-  three are then grouped into phrase-level `segments`. Whistle event times come
-  directly from the spectrogram frames.
+- Timestamps are in seconds from the start of the clip. `whisper-tiny` is not
+  asked for timestamps (it hallucinates when it is) — its segment times come from
+  **VAD** speech regions, one segment per 30 s window. Cartesia/Deepgram return
+  their own word-level times, grouped into phrase-level `segments`. Whistle event
+  times come directly from the spectrogram frames.
 - Local Whisper runs on CPU or GPU via `WHISPER_DEVICE` (see
   [Whisper compute device](#whisper-compute-device-cpu--gpu)) and transcribes in
   30 s windows so long clips don't trigger long-form hallucination loops.
