@@ -1,0 +1,221 @@
+import asyncio
+import os
+import tempfile
+from contextlib import contextmanager
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+
+from transcription import registry
+from transcription.vad import speech_span
+
+# Load .env so cloud transcribers (e.g. Cartesia) can read their API keys.
+load_dotenv()
+
+app = FastAPI(title="Voice AI — Speech to Text & Sound Detection", version="1.1.0")
+
+
+@contextmanager
+def _saved_upload(file: UploadFile, data: bytes):
+    """Write an upload to a temp file, yield its path, then clean it up."""
+    suffix = os.path.splitext(file.filename or "")[1] or ".wav"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(data)
+            tmp_path = tmp.name
+        yield tmp_path
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+async def _run_safely(fn, *args):
+    """Run a blocking fn in a worker thread; return (result, error_message)."""
+    try:
+        return await asyncio.to_thread(fn, *args), None
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/models")
+def models():
+    """List the speech-to-text models available for transcription."""
+    return {
+        "default": registry.DEFAULT_MODEL,
+        "models": registry.available_models(),
+    }
+
+
+@app.post("/transcribe")
+async def transcribe(
+    file: UploadFile = File(...),
+    model: str = Form(registry.DEFAULT_MODEL),
+    language: str | None = Form(None),
+):
+    """Accept an audio file and return its transcription.
+
+    - **file**: the audio to transcribe (wav, mp3, etc.)
+    - **model**: which model to use (see GET /models). Defaults to whisper-tiny.
+    - **language**: optional language hint, e.g. "english".
+    """
+    try:
+        transcriber = registry.get_transcriber(model)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown model '{model}'. Available: {registry.available_models()}",
+        )
+
+    data = await file.read()
+    with _saved_upload(file, data) as tmp_path:
+        # Cheap VAD pass first: if there's no speech, skip the model/API entirely
+        # (no GPU inference, no paid cloud call) and return an empty transcript.
+        if speech_span(tmp_path) is None:
+            return {
+                "model": model,
+                "language": language,
+                "text": "",
+                "skipped": "no speech detected",
+            }
+        try:
+            text = transcriber.transcribe(tmp_path, language=language)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}")
+
+    return {"model": model, "language": language, "text": text}
+
+
+@app.get("/detectors")
+def detectors():
+    """List the sound-event detectors available (e.g. whistle detection)."""
+    return {
+        "default": registry.DEFAULT_DETECTOR,
+        "detectors": registry.available_detectors(),
+    }
+
+
+@app.post("/detect")
+async def detect(
+    file: UploadFile = File(...),
+    detector: str = Form(registry.DEFAULT_DETECTOR),
+):
+    """Detect a sound event (e.g. a referee whistle) in an audio file.
+
+    Unlike /transcribe, this does not turn audio into words — use it for
+    non-speech sounds that Whisper would otherwise hallucinate (e.g. "shh").
+
+    - **file**: the audio to analyze (wav, mp3, etc.)
+    - **detector**: which detector to use (see GET /detectors). Default "whistle".
+
+    Returns the detected events with timestamps, e.g.
+    ``{"detector": "whistle", "whistle": true, "count": 1,
+       "events": [{"start": 1.2, "end": 1.7, "duration": 0.5, "confidence": 0.9}]}``.
+    """
+    try:
+        det = registry.get_detector(detector)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
+        )
+
+    data = await file.read()
+    with _saved_upload(file, data) as tmp_path:
+        try:
+            result = det.detect(tmp_path)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=f"Detection failed: {exc}")
+
+    return {"detector": detector, **result}
+
+
+@app.post("/analyze")
+async def analyze(
+    file: UploadFile = File(...),
+    model: str | None = Form(None),
+    detector: str = Form(registry.DEFAULT_DETECTOR),
+    language: str | None = Form(None),
+):
+    """Transcribe speech **and** detect sounds on one upload, concurrently.
+
+    By default this runs **every** transcription model (see /models) on the
+    audio, so you can compare them side by side; pass **model** to run just one.
+    Each transcriber plus the detector run independently in parallel worker
+    threads, and every result carries timestamps marking *when* it was detected:
+
+    - **transcriptions[name].segments[].start/end** — when each phrase was spoken.
+    - **whistle.events[].start/end** — when each whistle blow occurred.
+
+    Fields: **file** (audio), **model** (optional; one of /models — omit to run
+    all), **detector** (see /detectors), **language** (optional hint). If any
+    side errors, the others still return and the failing side reports an
+    ``error``.
+    """
+    # No model given -> run them all; otherwise run just the requested one.
+    model_names = [model] if model else registry.available_models()
+
+    transcribers = {}
+    for name in model_names:
+        try:
+            transcribers[name] = registry.get_transcriber(name)
+        except KeyError:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown model '{name}'. Available: {registry.available_models()}",
+            )
+    try:
+        det = registry.get_detector(detector)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
+        )
+
+    data = await file.read()
+    with _saved_upload(file, data) as tmp_path:
+        # Cheap VAD pass first. If the clip has no speech, skip every
+        # transcription model/API (no GPU inference, no paid cloud calls) — only
+        # the whistle detector runs, since a whistle is a non-speech sound.
+        if speech_span(tmp_path) is None:
+            whistle, w_err = await _run_safely(det.detect, tmp_path)
+            transcriptions = {
+                name: {"text": "", "segments": [], "skipped": "no speech detected"}
+                for name in transcribers
+            }
+            return {
+                "models": list(transcribers),
+                "detector": detector,
+                "language": language,
+                "transcriptions": transcriptions,
+                "whistle": whistle if w_err is None else {"error": w_err},
+            }
+
+        # Speech present: every transcriber and the detector are kicked off
+        # together and run in parallel worker threads.
+        results = await asyncio.gather(
+            *(
+                _run_safely(t.transcribe_segments, tmp_path, language)
+                for t in transcribers.values()
+            ),
+            _run_safely(det.detect, tmp_path),
+        )
+
+    *transcription_results, (whistle, w_err) = results
+    transcriptions = {
+        name: (res if err is None else {"error": err})
+        for name, (res, err) in zip(transcribers, transcription_results)
+    }
+
+    return {
+        "models": list(transcribers),
+        "detector": detector,
+        "language": language,
+        "transcriptions": transcriptions,
+        "whistle": whistle if w_err is None else {"error": w_err},
+    }
