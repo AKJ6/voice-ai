@@ -3,6 +3,10 @@ import os
 import tempfile
 from contextlib import contextmanager
 
+# Network defaults — override with HOST / PORT env vars if needed.
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "8000"))
+
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
@@ -219,3 +223,10 @@ async def analyze(
         "transcriptions": transcriptions,
         "whistle": whistle if w_err is None else {"error": w_err},
     }
+
+
+if __name__ == "__main__":
+    # Run the API directly: `python main.py` serves on http://localhost:8000
+    import uvicorn
+
+    uvicorn.run("main:app", host=HOST, port=PORT, reload=True)

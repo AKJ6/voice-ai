@@ -175,9 +175,20 @@ request (a server restart re-reads `.env`).
 
 ## Running
 
+Run it directly — this serves on **port 8000** (host `0.0.0.0`, reload on):
+
+```bash
+python main.py
+```
+
+Or launch with uvicorn explicitly:
+
 ```bash
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
+
+The host and port are configurable via the `HOST` and `PORT` env vars
+(defaults `0.0.0.0` and `8000`).
 
 - Interactive docs: http://localhost:8000/docs
 - Health check: http://localhost:8000/health
@@ -234,7 +245,7 @@ used — the audio is uploaded to Cartesia and the transcript is returned. This
 requires the `cartisa-api` key in `.env` (see [Setup](#cartesia-api-key-for-cloud-stt)).
 
 ```bash
-curl -F "file=@recording.wav" \
+curl -F "file=@output.wav" \
      -F "model=cartesia" \
      -F "language=english" \
      http://localhost:8000/transcribe
