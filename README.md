@@ -105,7 +105,7 @@ transcription/
   whisper.py               WhisperTranscriber — HF transformers ASR pipeline
   cartesia.py              CartesiaTranscriber — Cartesia hosted STT (cloud)
   deepgram.py              DeepgramTranscriber — Deepgram hosted STT (cloud)
-  vad.py                   energy VAD — speech onset/offset (no weights)
+  vad.py                   Silero neural VAD — speech onset/offset
   segments.py              group word timestamps into phrase-level segments
   whistle.py               WhistleDetector — FFT whistle detection (no weights)
   registry.py              name -> Transcriber / Detector maps (lazy + cached)
@@ -289,9 +289,12 @@ names (`english`) or ISO codes (`en`).
 
 ## VAD: resource-gating & Whisper timestamps
 
-A lightweight **voice-activity detector** (`transcription/vad.py`) runs before
-transcription. It's pure signal processing — `librosa` energy thresholding, no
-model weights, no GPU, fully offline — and serves two purposes:
+A **voice-activity detector** (`transcription/vad.py`) runs before
+transcription. It uses **Silero VAD** — a tiny bundled neural speech/non-speech
+model (no network, no GPU, fully offline). Unlike a plain energy threshold,
+Silero actually models speech, so loud **non-speech** (crowd noise, a referee
+whistle, ball thuds) is correctly treated as silence instead of being mistaken
+for speech because it happens to be loud. It serves two purposes:
 
 **1. Skip silent uploads (save resources).** `/transcribe` and `/analyze` run a
 cheap VAD pass on the audio first. If there's **no speech activity**, the
@@ -335,11 +338,11 @@ nothing to hallucinate on.
 > which tolerates both short clips and timestamp requests. Cartesia/Deepgram keep
 > their word-level → phrase segments regardless.
 
-**Tuning:** `vad.py` exposes a `top_db` threshold (default `30`). Lower it to
-treat quieter audio as silence (more aggressive gating); raise it to keep faint
-speech. `speech_intervals()` returns each speech region (these become Whisper's
-segment times), while `speech_span()` returns the overall `(onset, offset)` used
-for the speech gate.
+**Tuning:** `vad.py` exposes a `threshold` (default `0.5`) — the speech
+probability above which a window counts as speech. Lower it to catch quieter/low
+speech (more permissive); raise it to be stricter. `speech_intervals()` returns
+each speech region (these become Whisper's segment times), while `speech_span()`
+returns the overall `(onset, offset)` used for the speech gate.
 
 ## Phrase-level segments
 
@@ -559,8 +562,9 @@ the Audio Spectrogram Transformer) behind the same `detect()` interface.
   The whistle detector resamples to 22.05 kHz so it can see the 2–5 kHz band;
   the VAD runs at 16 kHz.
 - Models load lazily on first use and stay cached in memory for subsequent
-  requests. The whistle detector and VAD have no weights, so they are ready
-  immediately.
+  requests. The whistle detector has no weights, so it is ready immediately;
+  the Silero VAD model is tiny and bundled, loaded lazily on first use and then
+  cached.
 - Timestamps are in seconds from the start of the clip. `whisper-tiny` is not
   asked for timestamps (it hallucinates when it is) — its segment times come from
   **VAD** speech regions, one segment per 30 s window. Cartesia/Deepgram return

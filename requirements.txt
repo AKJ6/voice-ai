@@ -5,6 +5,7 @@ transformers
 torch
 soundfile
 librosa
+silero-vad
 numpy
 requests
 python-dotenv
