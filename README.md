@@ -14,6 +14,11 @@ change.
   (e.g. a basketball whistle) that Whisper would otherwise hallucinate as text.
 - **Combined analysis** — `POST /analyze` runs transcription **and** whistle
   detection on one upload, concurrently and independently.
+- **Game-event timeline** — `POST /events` maps the transcript against the regex
+  sets in `regx.json` and merges the matches with whistle blows into a single
+  **time-ordered** list of events (e.g. `Stop game` → `Whistle detected` →
+  `Start game`), each with its timestamp. New event types are added by editing
+  `regx.json` — no code change (see [Game-event timeline](#game-event-timeline--post-events)).
 - **Timestamped segments** — every backend returns timestamped `segments`, and
   every whistle blow is tagged with the time (in seconds) at which it occurs.
   Cartesia/Deepgram emit word-level times that are grouped into **phrases**;
@@ -47,6 +52,7 @@ change.
                     │   POST /transcribe  (file, model, language)    │
                     │   POST /detect      (file, detector)           │
                     │   POST /analyze     (file, model, detector, …) │
+                    │   POST /events      (file, model, detector, …) │
                     └─────────┬───────────────────────────┬──────────┘
                 resolve model │                            │ resolve detector
                               ▼                            ▼
@@ -95,6 +101,12 @@ separate worker threads. Their results — each with timestamps — are merged i
 one JSON response, and a failure on either side is reported in that side's
 `error` field without aborting the other.
 
+**Request flow** for `POST /events` is `/analyze` plus an interpretation step:
+after transcription and whistle detection run (same VAD gate, same concurrency),
+`transcription/events.py` matches the transcript segments against the `regx.json`
+pattern sets and merges the matches with the whistle blows into one
+time-sorted event timeline.
+
 ### Layout
 
 ```
@@ -106,6 +118,7 @@ transcription/
   cartesia.py              CartesiaTranscriber — Cartesia hosted STT (cloud)
   deepgram.py              DeepgramTranscriber — Deepgram hosted STT (cloud)
   vad.py                   Silero neural VAD — speech onset/offset
+  events.py                map transcript + whistles -> game-event timeline
   segments.py              group word timestamps into phrase-level segments
   whistle.py               WhistleDetector — FFT whistle detection (no weights)
   registry.py              name -> Transcriber / Detector maps (lazy + cached)
@@ -507,6 +520,71 @@ still return and the failing side reports an `error` field.
 This is the typical referee flow: the **whistle event** marks *when* play was
 stopped, and the **transcription segments** capture the call that followed —
 each with its own timestamp.
+
+## Game-event timeline — `POST /events`
+
+Where `/analyze` returns the *raw* transcript and whistle blows, `/events` goes
+one step further: it interprets them. The transcript is matched against the
+**regex sets** in `regx.json`, and each match — plus every whistle blow — becomes
+a named event. All events are merged into **one list sorted by time**, so the
+response reads in the order things happened in the audio.
+
+For a clip that says *"stop the game"*, then a 🔊 whistle, then *"start the
+game"*:
+
+```bash
+curl -F "file=@output.wav" \
+     -F "language=english" \
+     http://localhost:8000/events
+```
+
+```json
+{
+  "model": "whisper-tiny",
+  "detector": "whistle",
+  "language": "english",
+  "events": [
+    { "event": "stop_game",  "start": 0.5, "end": 1.8 },
+    { "event": "whistle",    "start": 2.5, "end": 3.0 },
+    { "event": "start_game", "start": 3.5, "end": 4.9 }
+  ],
+  "transcript": "so stop the game okay start the game",
+  "transcription_error": null,
+  "whistle_error": null
+}
+```
+
+Multipart form fields (same shape as `/analyze`):
+
+| Field      | Type   | Required | Description                                   |
+|------------|--------|----------|-----------------------------------------------|
+| `file`     | file   | yes      | Audio to analyze (wav, mp3, etc.)             |
+| `model`    | string | no       | Transcription model (see `/models`). Default `whisper-tiny`. |
+| `detector` | string | no       | Detector (see `/detectors`). Default `whistle`. |
+| `language` | string | no       | Language hint, e.g. `english`.                |
+
+**How matching works.** Each transcript **segment** (the current timestamp
+system — see [VAD](#vad-resource-gating--whisper-timestamps)) is tested,
+case-insensitively, against every pattern set. On a hit it emits one event —
+just the `event` name and **that segment's** `start`/`end`, nothing else. Whistle
+blows become `whistle` events with the detector's timestamps. The same VAD gate
+applies: a silent clip skips transcription (empty `transcript`) but the whistle
+detector still runs.
+
+**Config-driven events.** Event types come straight from `regx.json` — there is
+no hard-coded list. Each top-level key is a `<name>_patterns` set of regexes, and
+matches surface as event `<name>`:
+
+```json
+{
+  "start_game_patterns": ["\\bstart\\s+the\\s+game\\b", "\\bbegin\\s+the\\s+game\\b"],
+  "stop_game_patterns":  ["\\bstop\\s+the\\s+game\\b",  "\\bgame\\s+over\\b"]
+}
+```
+
+Add a new set (e.g. `"timeout_patterns": [...]`) and a `timeout` event appears
+automatically — no code change. The event name is the key with `_patterns`
+stripped (`stop_game_patterns` → `stop_game`); rename the key to change it.
 
 ## Adding a new model
 

@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
 from transcription import registry
+from transcription.events import build_timeline
 from transcription.vad import speech_span
 
 # Load .env so cloud transcribers (e.g. Cartesia) can read their API keys.
@@ -222,6 +223,74 @@ async def analyze(
         "language": language,
         "transcriptions": transcriptions,
         "whistle": whistle if w_err is None else {"error": w_err},
+    }
+
+
+@app.post("/events")
+async def events(
+    file: UploadFile = File(...),
+    model: str = Form(registry.DEFAULT_MODEL),
+    detector: str = Form(registry.DEFAULT_DETECTOR),
+    language: str | None = Form(None),
+):
+    """Recognize game events in an audio clip as a time-ordered timeline.
+
+    Transcribes the speech (Whisper by default; pass **model**=`cartesia`/
+    `deepgram` for cloud STT) and detects whistle blows, then maps each spoken
+    phrase against the regex sets in ``regx.json`` (e.g. ``stop_game_patterns``).
+    The result is a single list of events **sorted by time** — both spoken
+    commands and whistle blows — each tagged with the timestamp of when it
+    occurred. For audio "stop the game" → 🔊 → "start the game" you get::
+
+        [ {"event": "stop_game",  "label": "Stop game",  "start": ...},
+          {"event": "whistle",    "label": "Whistle detected", "start": ...},
+          {"event": "start_game", "label": "Start game", "start": ...} ]
+
+    Fields: **file** (audio), **model** (optional; one of /models),
+    **detector** (see /detectors), **language** (optional hint). New event types
+    are added by editing ``regx.json`` — no code change needed.
+    """
+    try:
+        transcriber = registry.get_transcriber(model)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown model '{model}'. Available: {registry.available_models()}",
+        )
+    try:
+        det = registry.get_detector(detector)
+    except KeyError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
+        )
+
+    data = await file.read()
+    with _saved_upload(file, data) as tmp_path:
+        # Cheap VAD pass first: if there's no speech, skip transcription (no GPU
+        # inference, no paid cloud call) but still run whistle detection — a
+        # whistle is a non-speech sound, so it isn't gated.
+        if speech_span(tmp_path) is None:
+            seg_result, seg_err = {"text": "", "segments": []}, None
+            whistle, w_err = await _run_safely(det.detect, tmp_path)
+        else:
+            # Speech present: transcription and whistle detection run in parallel.
+            (seg_result, seg_err), (whistle, w_err) = await asyncio.gather(
+                _run_safely(transcriber.transcribe_segments, tmp_path, language),
+                _run_safely(det.detect, tmp_path),
+            )
+
+    segments = (seg_result or {}).get("segments", []) if seg_err is None else []
+    timeline = build_timeline(segments, whistle if w_err is None else None)
+
+    return {
+        "model": model,
+        "detector": detector,
+        "language": language,
+        "events": timeline,
+        "transcript": (seg_result or {}).get("text", "") if seg_err is None else "",
+        "transcription_error": seg_err,
+        "whistle_error": w_err,
     }
 
 

@@ -16,7 +16,7 @@ from .whistle import WhistleDetector
 #   3. Add an entry here.
 # -----------------------------------------------------------------------------
 _FACTORIES = {
-    "whisper-tiny": lambda: WhisperTranscriber("./model/whisper-tiny"),
+    "whisper-tiny": lambda: WhisperTranscriber("./model/whisper-base"),
     # Cloud STT via Cartesia (ink-whisper). No local weights; needs the
     # `cartisa-api` key in .env and network access.
     "cartesia": lambda: CartesiaTranscriber("ink-whisper"),
