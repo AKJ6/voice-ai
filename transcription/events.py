@@ -20,6 +20,11 @@ _PATTERNS_PATH = os.path.join(
 )
 _SUFFIX = "_patterns"
 
+# Splits a segment into whitespace-delimited words, keeping each word's char
+# span so a regex match can be mapped back onto word indices (see
+# _interpolate_timestamps).
+_WORD = re.compile(r"\S+")
+
 # Compiled patterns are cached per path so regx.json is read+compiled once.
 _cache: dict[str, dict] = {}
 
@@ -48,11 +53,53 @@ def load_patterns(path: str = _PATTERNS_PATH) -> dict:
     return compiled
 
 
-def _command_events(segments: list[dict], path: str = _PATTERNS_PATH) -> list[dict]:
+def _interpolate_timestamps(seg: dict, match_span: tuple[int, int]):
+    """Estimate a command's timestamp inside a coarse segment by word position.
+
+    Whisper gives one ``start``/``end`` for the whole segment, not per word, so a
+    segment like "... stop the game start the game" tags *both* commands with the
+    full span. We assume a roughly constant speaking rate — each word takes
+    ``duration / total_words`` seconds — and map the matched phrase's word
+    indices onto that even grid::
+
+        command_start = seg_start + start_word_index       * seconds_per_word
+        command_end   = seg_start + (end_word_index + 1)   * seconds_per_word
+
+    This is a fallback for when word-level timestamps are unavailable (whisper-
+    tiny hallucinates if asked for them); transcribers that return real word
+    timings (Cartesia, Deepgram) feed tight per-phrase segments and skip this.
+
+    Falls back to the segment's own span if timing or words are missing.
+    """
+    seg_start, seg_end = seg.get("start"), seg.get("end")
+    spans = [m.span() for m in _WORD.finditer(seg.get("text") or "")]
+    total = len(spans)
+    if seg_start is None or seg_end is None or total == 0:
+        return seg_start, seg_end
+
+    m_start, m_end = match_span
+    # First word the match reaches into, and the last word it still covers.
+    start_idx = next((i for i, (_, we) in enumerate(spans) if we > m_start), 0)
+    end_idx = next(
+        (i for i in range(total - 1, -1, -1) if spans[i][0] < m_end), total - 1
+    )
+
+    seconds_per_word = (seg_end - seg_start) / total
+    cmd_start = seg_start + start_idx * seconds_per_word
+    cmd_end = seg_start + (end_idx + 1) * seconds_per_word
+    return round(cmd_start, 3), round(cmd_end, 3)
+
+
+def _command_events(
+    segments: list[dict], path: str = _PATTERNS_PATH, interpolate: bool = False
+) -> list[dict]:
     """Match each transcript segment's text against the regex sets.
 
     Each segment is ``{start, end, text}``. For every pattern set whose regex
-    hits the segment text, emit one event carrying that segment's timestamp.
+    hits the segment text, emit one event. By default the event carries the whole
+    segment's span; with ``interpolate=True`` (used for Whisper, whose segments
+    are coarse 30 s windows) the command's span is estimated from the matched
+    words' position within the segment — see :func:`_interpolate_timestamps`.
     """
     sets = load_patterns(path)
     events = []
@@ -61,14 +108,18 @@ def _command_events(segments: list[dict], path: str = _PATTERNS_PATH) -> list[di
         if not text:
             continue
         for spec in sets.values():
-            if any(rx.search(text) for rx in spec["regexes"]):
-                events.append(
-                    {
-                        "event": spec["event"],
-                        "start": seg.get("start"),
-                        "end": seg.get("end"),
-                    }
-                )
+            # First matching regex (patterns are ordered specific-first, so this
+            # yields the tightest match span to interpolate against).
+            match = next(
+                (m for m in (rx.search(text) for rx in spec["regexes"]) if m), None
+            )
+            if match is None:
+                continue
+            if interpolate:
+                start, end = _interpolate_timestamps(seg, match.span())
+            else:
+                start, end = seg.get("start"), seg.get("end")
+            events.append({"event": spec["event"], "start": start, "end": end})
     return events
 
 
@@ -87,12 +138,20 @@ def _whistle_events(whistle: dict | None) -> list[dict]:
 
 
 def build_timeline(
-    segments: list[dict], whistle: dict | None, path: str = _PATTERNS_PATH
+    segments: list[dict],
+    whistle: dict | None,
+    path: str = _PATTERNS_PATH,
+    interpolate: bool = False,
 ) -> list[dict]:
     """Merge command matches and whistle blows into one time-sorted timeline.
 
+    ``interpolate=True`` estimates each command's timestamp from its word
+    position within the segment instead of using the whole segment span — used
+    for Whisper, whose segments are coarse 30 s windows (see
+    :func:`_command_events`).
+
     Events with no start time (shouldn't normally happen) sort to the end.
     """
-    events = _command_events(segments, path) + _whistle_events(whistle)
+    events = _command_events(segments, path, interpolate) + _whistle_events(whistle)
     events.sort(key=lambda e: (e.get("start") is None, e.get("start") or 0.0))
     return events
