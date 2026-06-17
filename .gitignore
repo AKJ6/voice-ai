@@ -35,6 +35,7 @@ model/
 *.flac
 *.m4a
 *.ogg
+*.mp4
 recordings/
 
 # --- Generated / scratch outputs ---
