@@ -54,27 +54,34 @@ def load_patterns(path: str = _PATTERNS_PATH) -> dict:
 
 
 def _interpolate_timestamps(seg: dict, match_span: tuple[int, int]):
-    """Estimate a command's timestamp inside a coarse segment by word position.
+    """*Estimate* a command's timestamp inside a coarse segment by char position.
 
     Whisper gives one ``start``/``end`` for the whole segment, not per word, so a
     segment like "... stop the game start the game" tags *both* commands with the
-    full span. We assume a roughly constant speaking rate — each word takes
-    ``duration / total_words`` seconds — and map the matched phrase's word
-    indices onto that even grid::
+    full span. We approximate a constant speaking rate **per character** — longer
+    words take proportionally longer to pronounce than short ones — and spread
+    the segment's duration over the words' character counts (spaces excluded)::
 
-        command_start = seg_start + start_word_index       * seconds_per_word
-        command_end   = seg_start + (end_word_index + 1)   * seconds_per_word
+        seconds_per_char = duration / total_characters
+        command_start = seg_start + chars_before_command     * seconds_per_char
+        command_end   = seg_start + chars_until_command_end  * seconds_per_char
 
-    This is a fallback for when word-level timestamps are unavailable (whisper-
-    tiny hallucinates if asked for them); transcribers that return real word
-    timings (Cartesia, Deepgram) feed tight per-phrase segments and skip this.
+    The returned timestamps are ESTIMATES, not measured word timings. This is a
+    fallback for when word-level timestamps are unavailable (whisper-tiny
+    hallucinates if asked for them); transcribers that return real word timings
+    (Cartesia, Deepgram) feed tight per-phrase segments and skip this. The whole
+    estimate is isolated in this one function — swap it for real word timestamps
+    (e.g. Faster-Whisper ``word_timestamps=True``) without touching callers.
 
     Falls back to the segment's own span if timing or words are missing.
     """
     seg_start, seg_end = seg.get("start"), seg.get("end")
     spans = [m.span() for m in _WORD.finditer(seg.get("text") or "")]
     total = len(spans)
-    if seg_start is None or seg_end is None or total == 0:
+    # Per-word character counts (span length excludes the surrounding spaces).
+    lengths = [end - start for start, end in spans]
+    total_chars = sum(lengths)
+    if seg_start is None or seg_end is None or total_chars == 0:
         return seg_start, seg_end
 
     m_start, m_end = match_span
@@ -84,9 +91,13 @@ def _interpolate_timestamps(seg: dict, match_span: tuple[int, int]):
         (i for i in range(total - 1, -1, -1) if spans[i][0] < m_end), total - 1
     )
 
-    seconds_per_word = (seg_end - seg_start) / total
-    cmd_start = seg_start + start_idx * seconds_per_word
-    cmd_end = seg_start + (end_idx + 1) * seconds_per_word
+    # Cumulative characters before the command and through its last word.
+    chars_before = sum(lengths[:start_idx])
+    chars_until_end = sum(lengths[: end_idx + 1])
+
+    seconds_per_char = (seg_end - seg_start) / total_chars
+    cmd_start = seg_start + chars_before * seconds_per_char
+    cmd_end = seg_start + chars_until_end * seconds_per_char
     return round(cmd_start, 3), round(cmd_end, 3)
 
 

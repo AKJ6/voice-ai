@@ -565,11 +565,37 @@ Multipart form fields (same shape as `/analyze`):
 
 **How matching works.** Each transcript **segment** (the current timestamp
 system — see [VAD](#vad-resource-gating--whisper-timestamps)) is tested,
-case-insensitively, against every pattern set. On a hit it emits one event —
-just the `event` name and **that segment's** `start`/`end`, nothing else. Whistle
-blows become `whistle` events with the detector's timestamps. The same VAD gate
-applies: a silent clip skips transcription (empty `transcript`) but the whistle
-detector still runs.
+case-insensitively, against every pattern set, in pattern order (the first
+matching regex wins). On a hit it emits one event with the `event` name and a
+`start`/`end`. Whistle blows become `whistle` events with the detector's
+timestamps. The same VAD gate applies: a silent clip skips transcription (empty
+`transcript`) but the whistle detector still runs.
+
+**Per-command timestamps (Whisper only).** A `whisper-tiny` segment is a coarse
+30 s VAD window that can hold *several* commands, so tagging every command with
+the whole window's span would be wrong. For `model=whisper-tiny`, the event's
+`start`/`end` are therefore **estimated** by where the matched phrase sits inside
+the segment text, using **character-weighted interpolation**: the segment's
+duration is spread across its words' character counts (longer words take
+proportionally longer to say than short ones), and the command's span is read off
+the cumulative character position of its first and last words.
+
+```text
+seconds_per_char = (segment_end - segment_start) / total_characters
+command_start    = segment_start + chars_before_command    * seconds_per_char
+command_end      = segment_start + chars_until_command_end  * seconds_per_char
+```
+
+For the segment *"this is a test for voice AI stop the game start the game"*
+(`start=2.7`, `end=14.2`, 44 characters), this estimates `stop_game` at
+`8.189–11.064` and `start_game` at `11.064–14.2`, instead of giving both the full
+`2.7–14.2` window. These are **estimates**, not measured word times — the cloud
+backends (Cartesia/Deepgram) return real word timestamps grouped into tight
+phrase segments, so they skip interpolation and use the segment span directly.
+The whole estimate is isolated in `_interpolate_timestamps` in
+`transcription/events.py`; if a model later exposes real word timestamps (e.g.
+Faster-Whisper with `word_timestamps=True`), feed those per-word segments and
+the interpolation is bypassed.
 
 **Config-driven events.** Event types come straight from `regx.json` — there is
 no hard-coded list. Each top-level key is a `<name>_patterns` set of regexes, and
