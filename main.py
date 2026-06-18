@@ -281,13 +281,18 @@ async def events(
             )
 
     segments = (seg_result or {}).get("segments", []) if seg_err is None else []
-    # Whisper segments are coarse 30 s windows that may hold several commands, so
-    # estimate each command's timestamp by word position. The cloud models
-    # (Cartesia/Deepgram) already return tight per-phrase segments from real word
-    # timestamps and need no interpolation.
+    words = (seg_result or {}).get("words") if seg_err is None else None
+    # Whisper's per-region segments can split a command across a boundary, so it
+    # also returns per-word timings: commands are matched on the intact transcript
+    # and timed from the matched words. The cloud models (Cartesia/Deepgram)
+    # already return tight per-phrase segments from real word timestamps and need
+    # neither word-level matching nor interpolation.
     interpolate = model.startswith("whisper")
     timeline = build_timeline(
-        segments, whistle if w_err is None else None, interpolate=interpolate
+        segments,
+        whistle if w_err is None else None,
+        interpolate=interpolate,
+        words=words,
     )
 
     return {

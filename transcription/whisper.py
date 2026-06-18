@@ -5,9 +5,17 @@ import torch
 from .base import Transcriber
 from .vad import speech_intervals
 
-# Whisper's input is 16 kHz mono; we decode in 30 s windows (its receptive field).
+# Whisper's input is 16 kHz mono; a single decode tops out at its 30 s receptive
+# field, so any speech region longer than this is sub-split before decoding.
 TARGET_SR = 16000
 CHUNK_SECONDS = 30
+# Context padding (seconds) added on each side of a VAD region before decoding.
+# whisper-tiny clips the first phoneme / hallucinates on a bare isolated span
+# ("top of the game" instead of "stop the game"); a little surrounding audio
+# fixes that. The padding is decode-only — segment timestamps stay the exact VAD
+# bounds — so as long as it stays smaller than the inter-phrase gaps it never
+# pulls a neighbouring word into the wrong region.
+PAD_SECONDS = 0.3
 
 
 def _resolve_device(device: str | None) -> str:
@@ -30,57 +38,134 @@ def _resolve_device(device: str | None) -> str:
     return choice
 
 
-def _segments_for_window(text: str, speech: list[tuple[float, float]]) -> list[dict]:
-    """Spread a 30 s window's transcript across its VAD speech regions.
+def _assign_words_to_regions(
+    lengths: list[int], speech: list[tuple[float, float]]
+) -> list[tuple[tuple[float, float], list[int]]]:
+    """Assign word indices to VAD speech regions by char count, weighted by each
+    region's duration.
 
     Whisper gives one text blob per window with **no word timings** (we don't ask
     for them — see ``transcribe_segments``), but VAD tells us *which* sub-spans of
-    the window actually hold speech. Rather than tagging the whole window with one
-    coarse ``start``/``end``, we hand each speech region its own segment and
-    distribute the words across regions by **character count, weighted by each
-    region's duration** (a region twice as long holds ~twice the characters, and
-    longer words take proportionally longer to say than short ones).
+    the window actually hold speech. A region twice as long holds ~twice the
+    characters, and longer words take proportionally longer to say than short
+    ones, so we walk the words filling each region's character budget.
 
-    The resulting per-region start/end are ESTIMATES, not measured word times; a
-    window with a single speech region just uses that region's exact bounds. Real
-    word timestamps (e.g. Faster-Whisper ``word_timestamps=True``) would replace
-    this entirely.
+    Returns ``[((start, end), [word_idx, ...]), ...]`` — the shared core behind
+    both per-region segments (:func:`_segments_for_window`) and per-word timings
+    (:func:`_word_timings`), so the two never drift apart.
     """
-    words = text.split()
-    if not words or not speech:
+    n = len(lengths)
+    if not n or not speech:
         return []
-    # One speech region: no interpolation needed, use its exact bounds.
+    # One speech region: every word belongs to it, use its exact bounds.
     if len(speech) == 1:
-        s, e = speech[0]
-        return [{"start": round(s, 3), "end": round(e, 3), "text": text}]
+        return [(speech[0], list(range(n)))]
 
-    lengths = [len(w) for w in words]
-    total_chars = sum(lengths)
+    total_chars = sum(lengths) or 1
     durations = [e - s for s, e in speech]
     total_speech = sum(durations) or 1.0
 
-    segments: list[dict] = []
+    groups: list[tuple[tuple[float, float], list[int]]] = []
     wi = 0  # index of the next unassigned word
     chars_so_far = 0
     char_budget = 0.0  # cumulative chars that *should* be consumed by now
     for idx, (s, e) in enumerate(speech):
         char_budget += total_chars * durations[idx] / total_speech
         last = idx == len(speech) - 1
-        chunk = []
+        members: list[int] = []
         # Pull words until this region's character budget is met (decided by the
         # word's midpoint, to avoid biasing every boundary word into one region);
         # the final region sweeps up whatever words remain.
-        while wi < len(words) and (
-            last or chars_so_far + lengths[wi] / 2.0 <= char_budget
-        ):
-            chunk.append(words[wi])
+        while wi < n and (last or chars_so_far + lengths[wi] / 2.0 <= char_budget):
+            members.append(wi)
             chars_so_far += lengths[wi]
             wi += 1
-        if chunk:
-            segments.append(
-                {"start": round(s, 3), "end": round(e, 3), "text": " ".join(chunk)}
-            )
+        if members:
+            groups.append(((s, e), members))
+    return groups
+
+
+def _segments_for_window(text: str, speech: list[tuple[float, float]]) -> list[dict]:
+    """Spread a 30 s window's transcript across its VAD speech regions.
+
+    Rather than tagging the whole window with one coarse ``start``/``end``, hand
+    each speech region its own segment (words assigned by
+    :func:`_assign_words_to_regions`). The resulting per-region start/end are
+    ESTIMATES, not measured word times; a window with a single speech region just
+    uses that region's exact bounds.
+    """
+    words = text.split()
+    if not words or not speech:
+        return []
+    # One speech region: no interpolation needed, use its exact (raw) text.
+    if len(speech) == 1:
+        s, e = speech[0]
+        return [{"start": round(s, 3), "end": round(e, 3), "text": text}]
+
+    lengths = [len(w) for w in words]
+    segments: list[dict] = []
+    for (s, e), members in _assign_words_to_regions(lengths, speech):
+        chunk = [words[i] for i in members]
+        segments.append(
+            {"start": round(s, 3), "end": round(e, 3), "text": " ".join(chunk)}
+        )
     return segments
+
+
+def _decode_units(
+    intervals: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """VAD regions as decode units, sub-splitting any longer than the 30 s window.
+
+    Each unit is decoded on its own so its words land on the right region. A
+    region longer than Whisper's receptive field is cut into equal sub-spans
+    (continuous speech with no pause to split on — we fall back to even time
+    slicing there, the only place the old char-budget estimate still applies).
+    """
+    units: list[tuple[float, float]] = []
+    for s, e in intervals:
+        dur = e - s
+        if dur <= CHUNK_SECONDS:
+            units.append((s, e))
+            continue
+        n = int(dur // CHUNK_SECONDS) + 1
+        step = dur / n
+        for i in range(n):
+            units.append((s + i * step, e if i == n - 1 else s + (i + 1) * step))
+    return units
+
+
+def _word_timings(text: str, speech: list[tuple[float, float]]) -> list[dict]:
+    """Per-word ``{text, start, end}`` ESTIMATES for one window's transcript.
+
+    Same word→region assignment as :func:`_segments_for_window`, but emits one
+    entry per *word* — timed within its region by character position — instead of
+    one segment per region. Command matching runs on the intact text and maps a
+    match back onto these words, so a command is never lost to a segment boundary
+    while its timestamp still respects the pauses between speech regions.
+    """
+    words = text.split()
+    if not words or not speech:
+        return []
+    lengths = [len(w) for w in words]
+
+    timed: list[dict] = []
+    for (s, e), members in _assign_words_to_regions(lengths, speech):
+        region_chars = sum(lengths[i] for i in members) or 1
+        seconds_per_char = (e - s) / region_chars
+        cum = 0
+        for i in members:
+            w_start = s + cum * seconds_per_char
+            cum += lengths[i]
+            w_end = s + cum * seconds_per_char
+            timed.append(
+                {
+                    "text": words[i],
+                    "start": round(w_start, 3),
+                    "end": round(w_end, 3),
+                }
+            )
+    return timed
 
 
 class WhisperTranscriber(Transcriber):
@@ -150,27 +235,26 @@ class WhisperTranscriber(Transcriber):
 
         We deliberately do *not* ask Whisper for timestamps. Requesting them
         (``return_timestamps``) makes whisper-tiny hallucinate badly — it invents
-        words like "applause"/"snorkey" and loops — because it has to interleave
-        timestamp tokens with the text. Whisper's only job here is the words.
+        words like "applause"/"snorkey" and loops — and even when it behaves its
+        word spans are loose (e.g. "stop the game" as 6.4–9.7 s where VAD pins it
+        to 7.5–8.6). VAD owns all the timing; Whisper's only job is the words.
 
-        So instead: walk the audio in 30 s windows, transcribe each window for
-        clean text (exactly the no-timestamp decode that wisper-test.py uses),
-        and take the segment start/end from the VAD speech regions that fall
-        inside that window. Silent windows have no speech regions, so they are
-        skipped entirely (no audio handed to Whisper, nothing to hallucinate on).
+        So: VAD splits the audio into speech regions, and we decode **each region
+        on its own** (padded by ``PAD_SECONDS`` for context — see there). The
+        region's exact VAD bounds become its segment's start/end, and because the
+        region was decoded in isolation its words are guaranteed to belong to it —
+        no cross-region word leakage, which is what previously mis-timed commands
+        (a whole-window decode + char-budget split would assign "stop" to the
+        preceding region when that region was spoken slower than average).
 
-        Each window's text is then split across its speech regions — one segment
-        per region, words distributed by character-weighted interpolation (see
-        ``_segments_for_window``) — so the timestamps are per-region rather than
-        one coarse window-wide span. These per-region times are ESTIMATES (Whisper
-        gives no word timings); they're still coarser than real word-level
-        timestamps. We decode the *whole* window rather than each tiny VAD
-        interval on purpose: whisper-tiny needs the surrounding context — fed an
-        isolated 1 s clip it hallucinates ("Thank you.", "It's so cold.").
+        Per-region segments power the /analyze "when each phrase was spoken" view;
+        per-word timings (char-weighted *within* the region, see
+        ``_word_timings``) let command matching run on the intact transcript while
+        keeping tight timestamps. Silent gaps are never handed to Whisper, so
+        there's nothing for it to hallucinate on.
         """
         self.load()
 
-        import numpy as np
         import librosa
 
         generate_kwargs = self._generate_kwargs(language)
@@ -180,30 +264,24 @@ class WhisperTranscriber(Transcriber):
         # Speech regions (start, end in seconds) — these become the timestamps.
         intervals = speech_intervals(audio_path, sr=TARGET_SR)
 
-        window = CHUNK_SECONDS * TARGET_SR
         segments = []
-        for start in range(0, len(audio), window):
-            end = min(start + window, len(audio))
-            win_start, win_end = start / TARGET_SR, end / TARGET_SR
-
-            # Speech regions overlapping this window, clipped to its bounds.
-            speech = [
-                (max(s, win_start), min(e, win_end))
-                for s, e in intervals
-                if e > win_start and s < win_end
-            ]
-            if not speech:
-                continue  # silent window — skip, don't let Whisper hallucinate
+        words = []
+        for s, e in _decode_units(intervals):
+            # Pad for context, but keep the segment's bounds at the true VAD span.
+            a = max(0, int((s - PAD_SECONDS) * TARGET_SR))
+            b = min(len(audio), int((e + PAD_SECONDS) * TARGET_SR))
+            if b <= a:
+                continue
 
             text = self._pipe(
-                audio[start:end], generate_kwargs=generate_kwargs
+                audio[a:b], generate_kwargs=generate_kwargs
             )["text"].strip()
             if not text:
                 continue
 
-            # Split the window across its speech regions for tighter (estimated)
-            # per-region timestamps instead of one coarse window-wide span.
-            segments.extend(_segments_for_window(text, speech))
+            region = [(s, e)]
+            segments.extend(_segments_for_window(text, region))
+            words.extend(_word_timings(text, region))
 
         full_text = " ".join(seg["text"] for seg in segments)
-        return {"text": full_text, "segments": segments}
+        return {"text": full_text, "segments": segments, "words": words}
