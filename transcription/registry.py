@@ -1,8 +1,12 @@
+import os
+
 from .base import Transcriber
 from .cartesia import CartesiaTranscriber
 from .deepgram import DeepgramTranscriber
 from .whisper import WhisperTranscriber
 from .whistle import WhistleDetector
+from dotenv import load_dotenv
+load_dotenv()
 
 # -----------------------------------------------------------------------------
 # Model registry
@@ -16,7 +20,7 @@ from .whistle import WhistleDetector
 #   3. Add an entry here.
 # -----------------------------------------------------------------------------
 _FACTORIES = {
-    "whisper-tiny": lambda: WhisperTranscriber("./model/whisper-base"),
+    "whisper": lambda: WhisperTranscriber(os.environ["Whisper"]),
     # Cloud STT via Cartesia (ink-whisper). No local weights; needs the
     # `cartisa-api` key in .env and network access.
     "cartesia": lambda: CartesiaTranscriber("ink-whisper"),
@@ -28,7 +32,7 @@ _FACTORIES = {
 # Models are loaded lazily and cached after first use.
 _instances: dict[str, Transcriber] = {}
 
-DEFAULT_MODEL = "whisper-tiny"
+DEFAULT_MODEL = "whisper"
 
 
 def available_models() -> list[str]:

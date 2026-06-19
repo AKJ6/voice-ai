@@ -67,7 +67,7 @@ def _interpolate_timestamps(seg: dict, match_span: tuple[int, int]):
         command_end   = seg_start + chars_until_command_end  * seconds_per_char
 
     The returned timestamps are ESTIMATES, not measured word timings. This is a
-    fallback for when word-level timestamps are unavailable (whisper-tiny
+    fallback for when word-level timestamps are unavailable (whisper
     hallucinates if asked for them); transcribers that return real word timings
     (Cartesia, Deepgram) feed tight per-phrase segments and skip this. The whole
     estimate is isolated in this one function — swap it for real word timestamps

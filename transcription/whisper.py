@@ -10,7 +10,7 @@ from .vad import speech_intervals
 TARGET_SR = 16000
 CHUNK_SECONDS = 30
 # Context padding (seconds) added on each side of a VAD region before decoding.
-# whisper-tiny clips the first phoneme / hallucinates on a bare isolated span
+# whisper clips the first phoneme / hallucinates on a bare isolated span
 # ("top of the game" instead of "stop the game"); a little surrounding audio
 # fixes that. The padding is decode-only — segment timestamps stay the exact VAD
 # bounds — so as long as it stays smaller than the inter-phrase gaps it never
@@ -208,7 +208,7 @@ class WhisperTranscriber(Transcriber):
     def _generate_kwargs(self, language: str | None) -> dict:
         """Decoding options shared by both transcribe paths.
 
-        ``no_repeat_ngram_size`` guards against whisper-tiny's tendency to loop
+        ``no_repeat_ngram_size`` guards against whisper's tendency to loop
         on repetitive/noisy audio ("so stop, so stop, so stop…"). Forbidding any
         3-gram from repeating breaks the loop without affecting normal speech.
         """
@@ -234,7 +234,7 @@ class WhisperTranscriber(Transcriber):
         """Transcribe with timestamps, but let **VAD** own all the timing.
 
         We deliberately do *not* ask Whisper for timestamps. Requesting them
-        (``return_timestamps``) makes whisper-tiny hallucinate badly — it invents
+        (``return_timestamps``) makes whisper hallucinate badly — it invents
         words like "applause"/"snorkey" and loops — and even when it behaves its
         word spans are loose (e.g. "stop the game" as 6.4–9.7 s where VAD pins it
         to 7.5–8.6). VAD owns all the timing; Whisper's only job is the words.

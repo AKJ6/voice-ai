@@ -66,7 +66,7 @@ async def transcribe(
     """Accept an audio file and return its transcription.
 
     - **file**: the audio to transcribe (wav, mp3, etc.)
-    - **model**: which model to use (see GET /models). Defaults to whisper-tiny.
+    - **model**: which model to use (see GET /models). Defaults to whisper.
     - **language**: optional language hint, e.g. "english".
     """
     try:

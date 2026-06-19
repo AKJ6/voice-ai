@@ -2,7 +2,7 @@
 
 A FastAPI server that accepts audio files and either **transcribes** them to
 text (local Whisper under `./model`, or **Cartesia** / **Deepgram** cloud STT)
-or **detects sound events** such as a referee whistle. Ships with `whisper-tiny`,
+or **detects sound events** such as a referee whistle. Ships with `whisper`,
 the hosted `cartesia` and `deepgram` transcribers, and a built-in whistle
 detector, and is built so new models/detectors can be added with a one-line
 change.
@@ -22,12 +22,12 @@ change.
 - **Timestamped segments** — every backend returns timestamped `segments`, and
   every whistle blow is tagged with the time (in seconds) at which it occurs.
   Cartesia/Deepgram emit word-level times that are grouped into **phrases**;
-  `whisper-tiny` segments are **VAD-timed 30 s windows** (see below).
+  `whisper` segments are **VAD-timed 30 s windows** (see below).
 - **VAD speech-gating** — a cheap voice-activity check runs first; if the upload
   has no speech, the transcription models/APIs are **skipped entirely** (no GPU
   inference, no paid cloud calls). VAD also **provides Whisper's timestamps**:
   Whisper is asked only for text, and the segment start/end come from the VAD
-  speech regions (asking `whisper-tiny` for its own timestamps makes it
+  speech regions (asking `whisper` for its own timestamps makes it
   hallucinate — see [VAD](#vad-resource-gating--whisper-timestamps)).
 - **Long-audio safe** — Whisper transcribes in **30 s windows** so long clips
   don't trigger the sequential long-form decoder, which loops and hallucinates
@@ -77,7 +77,7 @@ change.
    └───────┬────────┘ └───────┬────────┘ └───────────┬──────────────┘
    loads weights from   POST api.cartesia.ai   POST api.deepgram.com
            ▼                  (ink-whisper)         (nova-3)
-     ./model/whisper-tiny
+     ./model/whisper
      ./model/<future-model>
 ```
 
@@ -111,8 +111,8 @@ time-sorted event timeline.
 
 ```
 main.py                    FastAPI app and HTTP endpoints
+regx.json                  game-event regex pattern sets (drives /events)
 transcription/
-  __init__.py
   base.py                  Transcriber interface (load + transcribe[_segments])
   whisper.py               WhisperTranscriber — HF transformers ASR pipeline
   cartesia.py              CartesiaTranscriber — Cartesia hosted STT (cloud)
@@ -123,7 +123,8 @@ transcription/
   whistle.py               WhistleDetector — FFT whistle detection (no weights)
   registry.py              name -> Transcriber / Detector maps (lazy + cached)
 model/
-  whisper-tiny/            local Whisper weights
+  whisper/            local Whisper weights (default model)
+  whisper-base/            local Whisper weights (larger, more accurate)
 requirements.txt
 ```
 
@@ -143,7 +144,7 @@ API key. Put it in a `.env` file at the project root under the name
 cartisa-api="sk_car_..."
 ```
 
-`.env` is git-ignored. Without it, the local `whisper-tiny` model still works;
+`.env` is git-ignored. Without it, the local `whisper` model still works;
 only requests using `model=cartesia` will error.
 
 ### Deepgram API key (for cloud STT)
@@ -155,7 +156,7 @@ API key. Put it in the same `.env` file under the name `deepgram-api`:
 deepgram-api="<your-deepgram-key>"
 ```
 
-As with Cartesia, the local `whisper-tiny` model works without it; only requests
+As with Cartesia, the local `whisper` model works without it; only requests
 using `model=deepgram` will error.
 
 ### Whisper compute device (CPU / GPU)
@@ -184,7 +185,7 @@ ever use `cuda:0`.
 Precedence is **constructor arg → `WHISPER_DEVICE` → auto-detect**. If you ask
 for a GPU but none is present, it logs a warning and falls back to CPU instead
 of crashing. The chosen device is printed on first load, e.g.
-`[whisper] loading './model/whisper-tiny' on cpu`. The device only applies to
+`[whisper] loading './model/whisper' on cpu`. The device only applies to
 the **local** Whisper model; Cartesia and Deepgram run on their own cloud
 hardware. Whisper loads lazily, so set this **before** the first transcription
 request (a server restart re-reads `.env`).
@@ -222,10 +223,10 @@ The host and port are configurable via the `HOST` and `PORT` env vars
 Lists the models available for transcription.
 
 ```json
-{ "default": "whisper-tiny", "models": ["cartesia", "deepgram", "whisper-tiny"] }
+{ "default": "whisper", "models": ["cartesia", "deepgram", "whisper"] }
 ```
 
-- `whisper-tiny` — local Whisper weights under `./model/whisper-tiny`.
+- `whisper` — local Whisper weights under `./model/whisper`.
 - `cartesia` — Cartesia hosted `ink-whisper` STT (cloud; needs `cartisa-api`).
 - `deepgram` — Deepgram hosted `nova-3` STT (cloud; needs `deepgram-api`).
 
@@ -236,7 +237,7 @@ Multipart form fields:
 | Field      | Type   | Required | Description                                   |
 |------------|--------|----------|-----------------------------------------------|
 | `file`     | file   | yes      | Audio to transcribe (wav, mp3, etc.)          |
-| `model`    | string | no       | Model name (see `/models`). Default `whisper-tiny`. |
+| `model`    | string | no       | Model name (see `/models`). Default `whisper`. |
 | `language` | string | no       | Language hint, e.g. `english`.                |
 
 Example:
@@ -250,7 +251,7 @@ curl -F "file=@output.wav" \
 Response:
 
 ```json
-{ "model": "whisper-tiny", "language": "english", "text": "..." }
+{ "model": "whisper", "language": "english", "text": "..." }
 ```
 
 ### Cloud transcription with Cartesia
@@ -327,13 +328,13 @@ runs** (a whistle is a non-speech sound, so it isn't gated):
   "transcriptions": {
     "cartesia":    { "text": "", "segments": [], "skipped": "no speech detected" },
     "deepgram":    { "text": "", "segments": [], "skipped": "no speech detected" },
-    "whisper-tiny":{ "text": "", "segments": [], "skipped": "no speech detected" }
+    "whisper":{ "text": "", "segments": [], "skipped": "no speech detected" }
   },
   "whistle": { "whistle": true, "count": 1, "events": [ ... ] }
 }
 ```
 
-**2. Provide Whisper's timestamps.** `whisper-tiny` is **not** asked for its own
+**2. Provide Whisper's timestamps.** `whisper` is **not** asked for its own
 timestamps. Requesting them (`return_timestamps`) forces the model to interleave
 timestamp tokens with the text, and on this tiny model that wrecks the output —
 it invents words (`"applause"`, `"snorkey"`) and loops. So in
@@ -343,9 +344,9 @@ come straight from the **VAD speech regions** inside that window. Silent windows
 have no speech regions and are skipped — no audio reaches Whisper, so it has
 nothing to hallucinate on.
 
-> This makes `whisper-tiny` segments **coarser** — one per 30 s speech window,
+> This makes `whisper` segments **coarser** — one per 30 s speech window,
 > not per word — but the text stays clean. The window is decoded as a whole on
-> purpose: fed an isolated 1–2 s VAD interval, `whisper-tiny` loses context and
+> purpose: fed an isolated 1–2 s VAD interval, `whisper` loses context and
 > hallucinates (`"Thank you."`, `"It's so cold."`). For finer, reliable
 > per-phrase Whisper timestamps, use a larger model (`whisper-base`/`small`),
 > which tolerates both short clips and timestamp requests. Cartesia/Deepgram keep
@@ -378,14 +379,14 @@ entry is therefore one phrase with a single `start`/`end`:
 `0.7` seconds). Lower it to split into shorter phrases; raise it to merge across
 longer pauses (e.g. `1.5` keeps `"Hey."` and `"How are you doing?"` as one
 segment). This grouping applies to the **cloud** backends only —
-`whisper-tiny` segments are VAD-timed 30 s windows (see
+`whisper` segments are VAD-timed 30 s windows (see
 [VAD](#vad-resource-gating--whisper-timestamps)), not word-grouped phrases.
 
 ## Long audio & Whisper (the 30 s window)
 
 Whisper's receptive field is **30 seconds**. Handing the local model a longer
 clip in one shot triggers the transformers pipeline's *sequential long-form*
-decoder, which on `whisper-tiny` gets stuck in a generation loop and emits the
+decoder, which on `whisper` gets stuck in a generation loop and emits the
 same phrase endlessly (`"so stop, so stop, so stop…"`). So both paths keep
 Whisper to 30 s windows:
 
@@ -403,7 +404,7 @@ accurately still.
 
 ## Detecting sounds (e.g. a whistle) vs. transcribing speech
 
-`whisper-tiny` is a **speech-to-text** model. Given non-speech audio such as a
+`whisper` is a **speech-to-text** model. Given non-speech audio such as a
 referee whistle it is *forced* to emit text and hallucinates words (commonly
 `"shh"`, `"you"`, or `"Thank you"`). There is no Whisper setting that makes it
 output `"whistle"` — recognizing a sound is a different task.
@@ -482,7 +483,7 @@ Results are keyed by model name under `transcriptions`:
 
 ```json
 {
-  "models": ["cartesia", "deepgram", "whisper-tiny"],
+  "models": ["cartesia", "deepgram", "whisper"],
   "detector": "whistle",
   "language": "english",
   "transcriptions": {
@@ -498,7 +499,7 @@ Results are keyed by model name under `transcriptions`:
         { "start": 0.80, "end": 2.16, "text": "Hey, how are you doing?" }
       ]
     },
-    "whisper-tiny": {
+    "whisper": {
       "text": "Hey, how are you doing?",
       "segments": [
         { "start": 0.80, "end": 2.40, "text": "Hey, how are you doing?" }
@@ -540,7 +541,7 @@ curl -F "file=@output.wav" \
 
 ```json
 {
-  "model": "whisper-tiny",
+  "model": "whisper",
   "detector": "whistle",
   "language": "english",
   "events": [
@@ -559,7 +560,7 @@ Multipart form fields (same shape as `/analyze`):
 | Field      | Type   | Required | Description                                   |
 |------------|--------|----------|-----------------------------------------------|
 | `file`     | file   | yes      | Audio to analyze (wav, mp3, etc.)             |
-| `model`    | string | no       | Transcription model (see `/models`). Default `whisper-tiny`. |
+| `model`    | string | no       | Transcription model (see `/models`). Default `whisper`. |
 | `detector` | string | no       | Detector (see `/detectors`). Default `whistle`. |
 | `language` | string | no       | Language hint, e.g. `english`.                |
 
@@ -571,9 +572,9 @@ matching regex wins). On a hit it emits one event with the `event` name and a
 timestamps. The same VAD gate applies: a silent clip skips transcription (empty
 `transcript`) but the whistle detector still runs.
 
-**Per-command timestamps (Whisper only).** A `whisper-tiny` segment is a coarse
+**Per-command timestamps (Whisper only).** A `whisper` segment is a coarse
 30 s VAD window that can hold *several* commands, so tagging every command with
-the whole window's span would be wrong. For `model=whisper-tiny`, the event's
+the whole window's span would be wrong. For `model=whisper`, the event's
 `start`/`end` are therefore **estimated** by where the matched phrase sits inside
 the segment text, using **character-weighted interpolation**: the segment's
 duration is spread across its words' character counts (longer words take
@@ -632,7 +633,7 @@ stripped (`stop_game_patterns` → `stop_game`); rename the key to change it.
 
    ```python
    _FACTORIES = {
-       "whisper-tiny": lambda: WhisperTranscriber("./model/whisper-tiny"),
+       "whisper": lambda: WhisperTranscriber("./model/whisper"),
        "my-model":     lambda: MyTranscriber("./model/my-model"),
    }
    ```
@@ -669,7 +670,7 @@ the Audio Spectrogram Transformer) behind the same `detect()` interface.
   requests. The whistle detector has no weights, so it is ready immediately;
   the Silero VAD model is tiny and bundled, loaded lazily on first use and then
   cached.
-- Timestamps are in seconds from the start of the clip. `whisper-tiny` is not
+- Timestamps are in seconds from the start of the clip. `whisper` is not
   asked for timestamps (it hallucinates when it is) — its segment times come from
   **VAD** speech regions, one segment per 30 s window. Cartesia/Deepgram return
   their own word-level times, grouped into phrase-level `segments`. Whistle event
