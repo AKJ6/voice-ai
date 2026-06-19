@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime
 
 # Network defaults — override with HOST / PORT env vars if needed.
 HOST = os.getenv("HOST", "0.0.0.0")
@@ -11,6 +12,11 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
 from transcription import registry
+from transcription.clip_timing import (
+    annotate_absolute,
+    default_timezone,
+    resolve_clip_start,
+)
 from transcription.events import build_timeline
 from transcription.vad import speech_span
 
@@ -246,6 +252,15 @@ async def events(
           {"event": "whistle",    "label": "Whistle detected", "start": ...},
           {"event": "start_game", "label": "Start game", "start": ...} ]
 
+    Each event carries both clip-relative timestamps (**start**/**end**, seconds
+    from the start of the clip — unchanged) **and** real-world absolute
+    timestamps (**absolute_start**/**absolute_end**, ISO 8601 in the configured
+    ``DEFAULT_TIMEZONE``, e.g. ``...+05:30``, or ``...Z`` for UTC). The absolute
+    times anchor the clip via **timestamp_source**, one of:
+    ``recording_metadata`` (the upload's recorded-at tag), ``creation_metadata``
+    (its file-creation tag), or ``upload_time_estimate``
+    (``request_received_time - media_duration`` when no metadata exists).
+
     Fields: **file** (audio), **model** (optional; one of /models),
     **detector** (see /detectors), **language** (optional hint). New event types
     are added by editing ``regx.json`` — no code change needed.
@@ -265,6 +280,11 @@ async def events(
             detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
         )
 
+    # Stamp when the request arrived — the basis for the upload-time estimate if
+    # the upload carries no recording/creation metadata of its own. Captured in
+    # the configured DEFAULT_TIMEZONE (UTC by default; see clip_timing).
+    request_received_time = datetime.now(default_timezone())
+
     data = await file.read()
     with _saved_upload(file, data) as tmp_path:
         # Cheap VAD pass first: if there's no speech, skip transcription (no GPU
@@ -280,6 +300,12 @@ async def events(
                 _run_safely(det.detect, tmp_path),
             )
 
+        # Anchor the clip on a real-world clock while the temp file still exists
+        # (ffprobe reads its metadata). Resolved here, applied to the timeline below.
+        clip_start, timestamp_source = await asyncio.to_thread(
+            resolve_clip_start, tmp_path, request_received_time
+        )
+
     segments = (seg_result or {}).get("segments", []) if seg_err is None else []
     words = (seg_result or {}).get("words") if seg_err is None else None
     # Whisper's per-region segments can split a command across a boundary, so it
@@ -294,6 +320,10 @@ async def events(
         interpolate=interpolate,
         words=words,
     )
+    # Add real-world absolute_start/absolute_end (+ timestamp_source) alongside
+    # the existing relative start/end — clients using only relative times are
+    # unaffected.
+    annotate_absolute(timeline, clip_start, timestamp_source)
 
     return {
         "model": model,

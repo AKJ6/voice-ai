@@ -545,15 +545,56 @@ curl -F "file=@output.wav" \
   "detector": "whistle",
   "language": "english",
   "events": [
-    { "event": "stop_game",  "start": 0.5, "end": 1.8 },
-    { "event": "whistle",    "start": 2.5, "end": 3.0 },
-    { "event": "start_game", "start": 3.5, "end": 4.9 }
+    { "event": "stop_game",  "start": 0.5, "end": 1.8,
+      "absolute_start": "2026-06-19T19:29:59.500+05:30", "absolute_end": "2026-06-19T19:30:00.800+05:30",
+      "timestamp_source": "recording_metadata" },
+    { "event": "whistle",    "start": 2.5, "end": 3.0,
+      "absolute_start": "2026-06-19T19:30:01.500+05:30", "absolute_end": "2026-06-19T19:30:02.000+05:30",
+      "timestamp_source": "recording_metadata" },
+    { "event": "start_game", "start": 3.5, "end": 4.9,
+      "absolute_start": "2026-06-19T19:30:02.500+05:30", "absolute_end": "2026-06-19T19:30:03.900+05:30",
+      "timestamp_source": "recording_metadata" }
   ],
   "transcript": "so stop the game okay start the game",
   "transcription_error": null,
   "whistle_error": null
 }
 ```
+
+### Real-world (absolute) timestamps
+
+Every event carries **two** timestamps so the timeline works both for clip
+playback and for correlation with real-world systems:
+
+- **`start` / `end`** — seconds from the start of the clip. **Unchanged**; use
+  these for seeking within the recording or debugging. Clients that only read
+  these keep working exactly as before — the absolute fields are purely additive.
+- **`absolute_start` / `absolute_end`** — ISO 8601 wall-clock times rendered in
+  the configured `DEFAULT_TIMEZONE` (e.g. `2026-06-19T19:29:59.500+05:30` for
+  `Asia/Kolkata`, or `...Z` when it's UTC), so an event can be lined up against
+  databases, scoreboards, sensor streams, or other cameras. The offset is always
+  explicit, so the value is unambiguous regardless of zone.
+
+Absolute times are computed as `clip_start_time + start` / `clip_start_time +
+end`, where `clip_start_time` is the clip's real-world start. **`timestamp_source`**
+reports how that anchor was found, in priority order:
+
+| `timestamp_source`     | Meaning |
+|------------------------|---------|
+| `recording_metadata`   | The upload's *recorded-at* tag (e.g. a camera's QuickTime `creationdate`, or `DATE_RECORDED`). Most accurate. |
+| `creation_metadata`    | The file's container `creation_time` tag (when it was written/muxed). |
+| `upload_time_estimate` | No metadata in the file — estimated as `request_received_time − media_duration`. Approximate (network/queue delay not accounted for). |
+
+Metadata is read with `ffprobe` (bundled with ffmpeg), so it works for both
+audio and video uploads. An event with no relative time (rare) reports `null`
+absolute times but still records the source.
+
+**Timezone (`DEFAULT_TIMEZONE`).** Set the output (and naive-metadata) timezone
+in `.env` — an IANA name (`Asia/Kolkata`, `America/New_York`) or a fixed offset
+(`+05:30`). It does two things: (1) the `absolute_*` fields are rendered in this
+zone, and (2) any metadata tag written *without* an offset is interpreted as
+being in this zone. Tags that already carry an offset are honoured as-is.
+Defaults to `UTC` (output as `...Z`).
 
 Multipart form fields (same shape as `/analyze`):
 
