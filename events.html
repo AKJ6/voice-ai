@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Voice AI — Game-event Timeline</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #181b22;
+    --panel-2: #1f232c;
+    --border: #2a2f3a;
+    --text: #e6e9ef;
+    --muted: #97a0b0;
+    --accent: #5b8cff;
+    --accent-2: #36d399;
+    --danger: #ff5c5c;
+    --warn: #f3b04b;
+    --radius: 14px;
+    --shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, system-ui, sans-serif;
+    background: radial-gradient(1200px 600px at 80% -10%, #1c2030 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 32px 18px 64px;
+  }
+  .wrap { max-width: 920px; margin: 0 auto; }
+  header h1 { font-size: 1.7rem; margin: 0 0 4px; letter-spacing: -0.02em; }
+  header p { color: var(--muted); margin: 0 0 24px; font-size: 0.95rem; }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 20px;
+    margin-bottom: 22px;
+  }
+
+  .row { display: flex; flex-wrap: wrap; gap: 14px; }
+  .field { display: flex; flex-direction: column; gap: 6px; flex: 1 1 160px; }
+  label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  input[type="text"], select {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 10px 12px;
+    border-radius: 10px;
+    font-size: 0.92rem;
+    outline: none;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--accent); }
+
+  .drop {
+    margin-top: 16px;
+    border: 1.5px dashed var(--border);
+    border-radius: var(--radius);
+    padding: 28px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+    background: var(--panel-2);
+  }
+  .drop:hover, .drop.over { border-color: var(--accent); background: #20283c; }
+  .drop strong { color: var(--text); }
+  .drop span { color: var(--muted); font-size: 0.9rem; }
+  .drop .file { margin-top: 10px; color: var(--accent-2); font-weight: 600; }
+
+  .actions { display: flex; align-items: center; gap: 14px; margin-top: 18px; }
+  button {
+    background: linear-gradient(180deg, #6a96ff, var(--accent));
+    border: none; color: white; font-weight: 600; font-size: 0.95rem;
+    padding: 12px 22px; border-radius: 11px; cursor: pointer;
+    transition: filter .15s, transform .05s;
+  }
+  button:hover { filter: brightness(1.07); }
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  .spinner {
+    width: 18px; height: 18px; border-radius: 50%;
+    border: 2.5px solid rgba(255,255,255,.25); border-top-color: #fff;
+    animation: spin .7s linear infinite; display: inline-block; vertical-align: -3px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .hidden { display: none !important; }
+
+  /* meta chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .chip {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 5px 12px; font-size: 0.82rem; color: var(--muted);
+  }
+  .chip b { color: var(--text); font-weight: 600; }
+
+  .transcript {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; font-size: 0.95rem;
+    line-height: 1.5; color: #d7dce6;
+  }
+  .section-title { font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); margin: 0 0 10px; }
+
+  /* timeline */
+  .timeline { position: relative; margin-left: 8px; padding-left: 26px; }
+  .timeline::before {
+    content: ""; position: absolute; left: 7px; top: 6px; bottom: 6px;
+    width: 2px; background: var(--border);
+  }
+  .event {
+    position: relative; margin-bottom: 14px;
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 12px; padding: 13px 16px;
+  }
+  .event::before {
+    content: ""; position: absolute; left: -23px; top: 18px;
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--dot, var(--accent)); border: 2px solid var(--panel);
+    box-shadow: 0 0 0 3px rgba(91,140,255,.15);
+  }
+  .event-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .event-name { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 1rem; }
+  .badge { font-size: 0.72rem; padding: 3px 9px; border-radius: 999px; font-weight: 600; }
+  .src-recording_metadata { background: rgba(54,211,153,.15); color: var(--accent-2); }
+  .src-creation_metadata  { background: rgba(91,140,255,.15); color: var(--accent); }
+  .src-upload_time_estimate { background: rgba(243,176,75,.15); color: var(--warn); }
+
+  .times { margin-top: 9px; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 18px; }
+  .time-block .k { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .time-block .v { font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+  .time-block .abs { color: var(--accent); font-size: 0.84rem; }
+
+  .alert { padding: 12px 14px; border-radius: 10px; font-size: 0.9rem; margin-top: 6px; }
+  .alert.err { background: rgba(255,92,92,.12); border: 1px solid rgba(255,92,92,.4); color: #ffb4b4; }
+  .alert.warn { background: rgba(243,176,75,.12); border: 1px solid rgba(243,176,75,.4); color: #ffd79a; }
+  .empty { color: var(--muted); text-align: center; padding: 20px; }
+  footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 30px; }
+  code { background: var(--panel-2); padding: 2px 6px; border-radius: 6px; font-size: 0.85em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🏀 Game-event Timeline</h1>
+    <p>Upload an audio/video clip — the <code>/events</code> endpoint transcribes it,
+       detects whistles, and returns a time-ordered list of game events.</p>
+  </header>
+
+  <!-- Controls -->
+  <div class="card">
+    <div class="row">
+      <div class="field" style="flex: 2 1 240px;">
+        <label for="base">API base URL</label>
+        <input type="text" id="base" value="http://localhost:8000" />
+      </div>
+      <div class="field">
+        <label for="model">Model</label>
+        <select id="model"></select>
+      </div>
+      <div class="field">
+        <label for="detector">Detector</label>
+        <select id="detector"></select>
+      </div>
+      <div class="field">
+        <label for="language">Language</label>
+        <input type="text" id="language" value="english" placeholder="e.g. english" />
+      </div>
+    </div>
+
+    <div class="drop" id="drop">
+      <strong>Drop an audio/video file here</strong><br />
+      <span>or click to browse (.wav, .mp3, .mp4, .m4a …)</span>
+      <div class="file" id="fileName"></div>
+      <input type="file" id="file" accept="audio/*,video/*" class="hidden" />
+    </div>
+
+    <div class="actions">
+      <button id="go" disabled>Analyze clip</button>
+      <span id="status" style="color: var(--muted); font-size: 0.9rem;"></span>
+    </div>
+  </div>
+
+  <!-- Results -->
+  <div class="card hidden" id="results">
+    <div class="chips" id="chips"></div>
+    <div id="errors"></div>
+
+    <p class="section-title">Transcript</p>
+    <div class="transcript" id="transcript"></div>
+
+    <p class="section-title" style="margin-top: 22px;">Events</p>
+    <div class="timeline" id="timeline"></div>
+  </div>
+
+  <footer>Voice AI · <code>POST /events</code></footer>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const drop = $("drop"), fileInput = $("file");
+  let selectedFile = null;
+
+  // Pretty event labels; falls back to title-casing the raw id.
+  const LABELS = {
+    whistle: "🟡 Whistle detected",
+    stop_game: "⛔ Stop game",
+    start_game: "▶️ Start game",
+    timeout: "⏸️ Timeout",
+  };
+  const DOTS = {
+    whistle: "#f3b04b", stop_game: "#ff5c5c", start_game: "#36d399", timeout: "#5b8cff",
+  };
+  const labelFor = (e) =>
+    LABELS[e] || e.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+  // ---- file selection (click + drag/drop) ----
+  drop.addEventListener("click", () => fileInput.click());
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => {
+    e.preventDefault(); drop.classList.remove("over");
+    if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener("change", () => { if (fileInput.files.length) setFile(fileInput.files[0]); });
+
+  function setFile(f) {
+    selectedFile = f;
+    $("fileName").textContent = `${f.name}  (${(f.size / 1024 / 1024).toFixed(2)} MB)`;
+    $("go").disabled = false;
+  }
+
+  // ---- populate model / detector dropdowns from the API ----
+  async function loadOptions() {
+    const base = $("base").value.replace(/\/+$/, "");
+    await fillSelect(`${base}/models`, "model", "models", "default", ["whisper"]);
+    await fillSelect(`${base}/detectors`, "detector", "detectors", "default", ["whistle"]);
+  }
+  async function fillSelect(url, selId, listKey, defKey, fallback) {
+    const sel = $(selId);
+    let items = fallback, def = fallback[0];
+    try {
+      const r = await fetch(url);
+      if (r.ok) { const d = await r.json(); items = d[listKey] || fallback; def = d[defKey] || items[0]; }
+    } catch (_) { /* server not up yet — keep fallback */ }
+    sel.innerHTML = "";
+    items.forEach((it) => {
+      const o = document.createElement("option");
+      o.value = it; o.textContent = it; if (it === def) o.selected = true;
+      sel.appendChild(o);
+    });
+  }
+  $("base").addEventListener("change", loadOptions);
+  loadOptions();
+
+  // ---- submit ----
+  $("go").addEventListener("click", analyze);
+
+  async function analyze() {
+    if (!selectedFile) return;
+    const base = $("base").value.replace(/\/+$/, "");
+    const fd = new FormData();
+    fd.append("file", selectedFile);
+    fd.append("model", $("model").value);
+    fd.append("detector", $("detector").value);
+    if ($("language").value.trim()) fd.append("language", $("language").value.trim());
+
+    setBusy(true);
+    try {
+      const r = await fetch(`${base}/events`, { method: "POST", body: fd });
+      const text = await r.text();
+      let data;
+      try { data = JSON.parse(text); } catch { throw new Error(text || `HTTP ${r.status}`); }
+      if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+      render(data);
+    } catch (err) {
+      renderFatal(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function setBusy(b) {
+    $("go").disabled = b || !selectedFile;
+    $("status").innerHTML = b ? '<span class="spinner"></span> analyzing…' : "";
+  }
+
+  // ---- rendering ----
+  function render(d) {
+    $("results").classList.remove("hidden");
+
+    $("chips").innerHTML = [
+      ["Model", d.model], ["Detector", d.detector],
+      ["Language", d.language || "—"], ["Events", (d.events || []).length],
+    ].map(([k, v]) => `<span class="chip">${k} <b>${escapeHtml(String(v))}</b></span>`).join("");
+
+    const errs = [];
+    if (d.transcription_error) errs.push(`<div class="alert err">Transcription error: ${escapeHtml(d.transcription_error)}</div>`);
+    if (d.whistle_error) errs.push(`<div class="alert err">Whistle error: ${escapeHtml(d.whistle_error)}</div>`);
+    $("errors").innerHTML = errs.join("");
+
+    $("transcript").textContent = d.transcript || "(no speech detected)";
+
+    const events = d.events || [];
+    if (!events.length) {
+      $("timeline").innerHTML = '<div class="empty">No events recognized in this clip.</div>';
+      return;
+    }
+    $("timeline").innerHTML = events.map(eventCard).join("");
+  }
+
+  function eventCard(e) {
+    const src = e.timestamp_source || "—";
+    const dot = DOTS[e.event] || "#5b8cff";
+    return `
+      <div class="event" style="--dot:${dot}">
+        <div class="event-head">
+          <div class="event-name"><span>${escapeHtml(labelFor(e.event))}</span></div>
+          <span class="badge src-${escapeHtml(src)}">${escapeHtml(src.replace(/_/g, " "))}</span>
+        </div>
+        <div class="times">
+          <div class="time-block">
+            <div class="k">Clip-relative</div>
+            <div class="v">${fmt(e.start)} → ${fmt(e.end)} s</div>
+          </div>
+          <div class="time-block">
+            <div class="k">Real-world</div>
+            <div class="v abs">${escapeHtml(e.absolute_start || "—")}</div>
+            <div class="v abs">${escapeHtml(e.absolute_end || "—")}</div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderFatal(msg) {
+    $("results").classList.remove("hidden");
+    $("chips").innerHTML = ""; $("transcript").textContent = "";
+    $("timeline").innerHTML = "";
+    $("errors").innerHTML =
+      `<div class="alert err"><b>Request failed:</b> ${escapeHtml(msg)}<br>
+       <span style="opacity:.8">Is the server running, and is the API base URL correct?
+       Cross-origin calls need the CORS middleware enabled in <code>main.py</code>.</span></div>`;
+  }
+
+  const fmt = (n) => (typeof n === "number" ? n.toFixed(2) : "—");
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+</script>
+</body>
+</html>

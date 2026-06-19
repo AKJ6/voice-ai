@@ -10,6 +10,7 @@ PORT = int(os.getenv("PORT", "8000"))
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 
 from transcription import registry
 from transcription.clip_timing import (
@@ -24,6 +25,15 @@ from transcription.vad import speech_span
 load_dotenv()
 
 app = FastAPI(title="Voice AI — Speech to Text & Sound Detection", version="1.1.0")
+
+# Allow the bundled events.html (opened from file:// or any host) to call the
+# API from the browser. Permissive by design — this is a local dev tool.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @contextmanager
