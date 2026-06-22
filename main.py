@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 from contextlib import contextmanager
@@ -9,7 +10,15 @@ HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 
 from transcription import registry
@@ -17,8 +26,14 @@ from transcription.clip_timing import (
     annotate_absolute,
     default_timezone,
     resolve_clip_start,
+    resolve_stream_start,
 )
 from transcription.events import build_timeline
+from transcription.live import LiveEventSession
+from transcription.streaming import (
+    DEFAULT_STREAMING_MODEL,
+    get_streaming_transcriber,
+)
 from transcription.vad import speech_span
 
 # Load .env so cloud transcribers (e.g. Cartesia) can read their API keys.
@@ -344,6 +359,141 @@ async def events(
         "transcription_error": seg_err,
         "whistle_error": w_err,
     }
+
+
+@app.websocket("/events/live")
+async def events_live(websocket: WebSocket):
+    """Live, near-real-time ``/events`` over a WebSocket.
+
+    The client streams microphone audio and receives recognized events as they
+    happen, using the **same** command/whistle detection pipeline as ``POST
+    /events`` (regx.json + build_timeline). See ``transcription/live.py``.
+
+    Protocol — the client sends:
+      * an optional opening **text** frame ``{"type":"start", "model":...,
+        "language":...}`` to pick the streaming model (see GET /models) and a
+        language hint. Sent before audio; omit to accept the defaults.
+      * **binary** frames of 16 kHz, mono, 16-bit little-endian PCM audio.
+      * an optional ``{"type":"stop"}`` text frame to flush and close cleanly.
+
+    The server sends back **text** frames, each a JSON object with a ``type``:
+      * ``{"type":"ready", ...}``       — session created, audio accepted now.
+      * ``{"type":"transcript", ...}``  — an utterance's text (for visibility).
+      * ``{"type":"event", ...}``       — one recognized event, identical in shape
+        to a ``/events`` item (``event``/``start``/``end`` + ``absolute_*``);
+        ``start``/``end`` are seconds from the **start of the session**.
+      * ``{"type":"error", ...}``       — a non-fatal per-stage failure.
+
+    This handler is intentionally thin — transport only. All buffering, VAD,
+    endpointing, transcription and event generation live in ``LiveEventSession``.
+    """
+    await websocket.accept()
+
+    # One websocket, two worker tasks emitting concurrently — serialize sends so
+    # frames never interleave.
+    send_lock = asyncio.Lock()
+
+    async def emit(message: dict) -> None:
+        async with send_lock:
+            try:
+                await websocket.send_json(message)
+            except Exception:  # noqa: BLE001 — peer gone mid-send; stop loop handles it
+                pass
+
+    # When the stream connected — the basis for absolute event timestamps if the
+    # client doesn't supply its own start time. Captured in DEFAULT_TIMEZONE,
+    # exactly like /events stamps request_received_time.
+    request_received_time = datetime.now(default_timezone())
+
+    session: LiveEventSession | None = None
+
+    async def ensure_session(
+        model: str, language: str | None, started_at: str | None
+    ) -> LiveEventSession | None:
+        try:
+            transcriber = get_streaming_transcriber(model)
+        except KeyError:
+            await emit(
+                {
+                    "type": "error",
+                    "stage": "start",
+                    "detail": f"Unknown streaming model '{model}'.",
+                }
+            )
+            return None
+        detector = registry.get_detector(registry.DEFAULT_DETECTOR)
+        # Anchor the session clock the same way /events anchors a clip: a
+        # client-supplied start time acts as recording metadata; otherwise fall
+        # back to the connect time in the configured timezone.
+        session_start, source = resolve_stream_start(started_at, request_received_time)
+        sess = LiveEventSession(
+            transcriber,
+            detector,
+            emit,
+            language=language,
+            session_start=session_start,
+            timestamp_source=source,
+        )
+        await sess.start()
+        await emit(
+            {
+                "type": "ready",
+                "model": model,
+                "language": language,
+                "timestamp_source": source,
+            }
+        )
+        return sess
+
+    model = DEFAULT_STREAMING_MODEL
+    language = None
+    started_at: str | None = None
+    try:
+        while True:
+            msg = await websocket.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+
+            data = msg.get("bytes")
+            if data is not None:
+                # Lazily create the session on first audio if no start frame came.
+                if session is None:
+                    session = await ensure_session(model, language, started_at)
+                    if session is None:
+                        break
+                session.feed(data)
+                continue
+
+            text = msg.get("text")
+            if text is None:
+                continue
+            # Control frame.
+            try:
+                ctrl = json.loads(text)
+            except (ValueError, TypeError):
+                continue
+            kind = ctrl.get("type")
+            if kind == "start":
+                model = ctrl.get("model") or model
+                language = ctrl.get("language", language)
+                # Optional client-supplied recording start (ISO 8601) — the live
+                # analogue of /events recording metadata.
+                started_at = ctrl.get("started_at", started_at)
+                if session is None:
+                    session = await ensure_session(model, language, started_at)
+                    if session is None:
+                        break
+            elif kind == "stop":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if session is not None:
+            await session.stop()
+        try:
+            await websocket.close()
+        except Exception:  # noqa: BLE001 — already closed
+            pass
 
 
 if __name__ == "__main__":

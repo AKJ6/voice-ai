@@ -48,6 +48,21 @@ class WhistleDetector:
         import librosa
 
         y, sr = librosa.load(audio_path, sr=self.sample_rate, mono=True)
+        return self.detect_array(y, sr)
+
+    def detect_array(self, y, sr: int) -> dict:
+        """Detect whistles in an in-memory mono float32 array sampled at ``sr``.
+
+        The file-based :meth:`detect` is a thin wrapper that loads+resamples then
+        defers here. The live pipeline calls this directly on the continuous audio
+        stream (16 kHz), avoiding a temp-file round-trip per chunk. The whistle
+        band (2-5 kHz) sits well under the 16 kHz Nyquist, so no resample to
+        ``self.sample_rate`` is needed — the analysis is driven by the passed
+        ``sr``.
+        """
+        import librosa
+
+        y = np.asarray(y, dtype=np.float32)
         if y.size == 0:
             return {"whistle": False, "count": 0, "events": []}
 

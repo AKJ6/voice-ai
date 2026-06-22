@@ -19,6 +19,13 @@ change.
   **time-ordered** list of events (e.g. `Stop game` → `Whistle detected` →
   `Start game`), each with its timestamp. New event types are added by editing
   `regx.json` — no code change (see [Game-event timeline](#game-event-timeline--post-events)).
+- **Live game-event stream** — `WS /events/live` is the near-real-time
+  counterpart of `/events`: a client streams microphone audio over a WebSocket
+  and receives the **same** events (commands + whistles) as they happen, through
+  the identical `regx.json` + `build_timeline` pipeline. Speech is endpointed by
+  VAD and transcribed with **Faster-Whisper** (real word timestamps); whistle
+  detection runs in parallel on the continuous stream. See
+  [Live events over WebSocket](#live-events-over-websocket--ws-eventslive).
 - **Timestamped segments** — every backend returns timestamped `segments`, and
   every whistle blow is tagged with the time (in seconds) at which it occurs.
   Cartesia/Deepgram emit word-level times that are grouped into **phrases**;
@@ -53,6 +60,7 @@ change.
                     │   POST /detect      (file, detector)           │
                     │   POST /analyze     (file, model, detector, …) │
                     │   POST /events      (file, model, detector, …) │
+                    │   WS   /events/live (live mic stream)          │
                     └─────────┬───────────────────────────┬──────────┘
                 resolve model │                            │ resolve detector
                               ▼                            ▼
@@ -107,6 +115,17 @@ after transcription and whistle detection run (same VAD gate, same concurrency),
 pattern sets and merges the matches with the whistle blows into one
 time-sorted event timeline.
 
+**Connection flow** for `WS /events/live` keeps the *same* interpretation step
+but feeds it from a live stream instead of a file. The thin WebSocket handler in
+`main.py` does transport only — it creates a `LiveEventSession`
+(`transcription/live.py`) and forwards incoming PCM frames to it. The session
+buffers the audio, uses **Silero VAD** to detect when a phrase ends, hands each
+finalized utterance to **Faster-Whisper** for transcription, and runs whistle
+detection **in parallel** on the continuous stream. Both feed the same
+`build_timeline` → `regx.json` matcher, so events are emitted back over the
+socket in the identical shape as `/events` (see
+[Live events over WebSocket](#live-events-over-websocket--ws-eventslive)).
+
 ### Layout
 
 ```
@@ -115,13 +134,19 @@ regx.json                  game-event regex pattern sets (drives /events)
 transcription/
   base.py                  Transcriber interface (load + transcribe[_segments])
   whisper.py               WhisperTranscriber — HF transformers ASR pipeline
+  faster_whisper.py        FasterWhisperTranscriber — CTranslate2, file + array (live STT)
   cartesia.py              CartesiaTranscriber — Cartesia hosted STT (cloud)
   deepgram.py              DeepgramTranscriber — Deepgram hosted STT (cloud)
-  vad.py                   Silero neural VAD — speech onset/offset
+  streaming.py             StreamingTranscriber protocol + live-backend registry
+  live.py                  LiveEventSession — VAD-endpointed live event pipeline
+  vad.py                   Silero neural VAD — speech onset/offset (+ streaming endpointer)
   events.py                map transcript + whistles -> game-event timeline
   segments.py              group word timestamps into phrase-level segments
   whistle.py               WhistleDetector — FFT whistle detection (no weights)
+  clip_timing.py           resolve real-world clip/stream start -> absolute timestamps
   registry.py              name -> Transcriber / Detector maps (lazy + cached)
+client/
+  live_mic.py              microphone -> WS /events/live streaming client
 model/
   whisper/            local Whisper weights (default model)
   whisper-base/            local Whisper weights (larger, more accurate)
@@ -189,6 +214,39 @@ of crashing. The chosen device is printed on first load, e.g.
 the **local** Whisper model; Cartesia and Deepgram run on their own cloud
 hardware. Whisper loads lazily, so set this **before** the first transcription
 request (a server restart re-reads `.env`).
+
+### Faster-Whisper (the live `/events/live` model)
+
+The live endpoint transcribes with **Faster-Whisper** (CTranslate2), chosen for
+its speed and **real word-level timestamps**. Its model and device are
+configured in `.env` — the model name lives there, it is **not** hard-coded:
+
+```dotenv
+# size name (tiny | base | small | medium | large-v3) or a CTranslate2 model dir
+FASTER_WHISPER_MODEL="base"
+# auto | cpu | cuda   (auto falls back to CPU if the GPU libraries are missing)
+FASTER_WHISPER_DEVICE="auto"
+```
+
+| `FASTER_WHISPER_DEVICE` | Meaning |
+|-------------------------|---------|
+| `auto` (default) | use the GPU **only if** CTranslate2's CUDA libraries are loadable, else CPU |
+| `cpu` | force CPU (`int8`) — works anywhere |
+| `cuda` / `gpu` | force the GPU (`float16`) |
+
+A size name (e.g. `base`) is downloaded and cached on first use; a path is loaded
+as-is. The chosen device/compute type is printed on first load, e.g.
+`[faster-whisper] loading 'base' on cuda (float16)`. Override the compute type
+with `FASTER_WHISPER_COMPUTE_TYPE` (e.g. `int8_float16`) if needed.
+
+> **GPU note.** CTranslate2 links its **own** cuBLAS/cuDNN, separate from
+> torch's — `torch.cuda.is_available()` being true is *not* enough. If
+> `libcublas.so.12` / `libcudnn.so.9` aren't on the loader path, `auto` cleanly
+> falls back to CPU (it probes before committing). To run the live model on the
+> GPU, install the wheels into your venv:
+> `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12`. `auto` then upgrades to
+> CUDA on the next start. An unrecognized device value (e.g. a typo) logs a
+> warning and is treated as `auto` rather than silently using the CPU.
 
 ## Running
 
@@ -654,6 +712,117 @@ Add a new set (e.g. `"timeout_patterns": [...]`) and a `timeout` event appears
 automatically — no code change. The event name is the key with `_patterns`
 stripped (`stop_game_patterns` → `stop_game`); rename the key to change it.
 
+## Live events over WebSocket — `WS /events/live`
+
+`/events/live` is the **live** counterpart of `/events`: instead of uploading a
+finished clip, a client streams microphone audio and gets events back as they
+happen. It is built so the recognition logic is **shared, not duplicated** —
+every finalized utterance flows through the exact same `build_timeline` +
+`regx.json` matcher as `/events`, so the two endpoints always agree on what
+counts as an event and emit the identical event shape.
+
+### Pipeline
+
+```
+mic (client)  ──16 kHz mono PCM frames──►  WS /events/live  ──►  LiveEventSession
+                                                                  │
+                              ┌───────────────────────────────────┴───────────┐
+                              │                                                │
+                        Silero VAD (endpointing)                   Whistle detector
+                        speech → silence → finalize                (continuous stream,
+                              │                                      parallel to VAD)
+                        Faster-Whisper transcribe                          │
+                              │                                            │
+                              └──────────►  build_timeline (regx.json)  ◄───┘
+                                                  │
+                                       dedup/cooldown + absolute timestamps
+                                                  │
+                                          events streamed back
+```
+
+- **VAD endpointing, not fixed chunks.** Audio is buffered and split on *speech
+  boundaries* — a phrase is finalized only after a short trailing silence — so a
+  command is never cut across a chunk boundary. This aligns with the whole-phrase
+  regex matcher.
+- **Whistle runs in parallel, independent of VAD.** Whistles read as *non-speech*,
+  so the detector observes the continuous stream on its own cadence rather than
+  being gated by speech detection.
+- **Dedup / cooldown.** An identical event is suppressed if it repeats within a
+  short cooldown window (default ~1 s), smoothing over duplicate/overlapping
+  detections.
+- **Near-real-time, by design.** An event for a phrase lands roughly
+  `phrase_duration + silence_threshold + transcription_time` after it was spoken.
+  There is no partial-hypothesis correction — correctness and stability over
+  minimum latency.
+
+### Protocol
+
+The client sends:
+
+| Frame | Payload | When |
+|-------|---------|------|
+| text  | `{"type":"start","model":"faster-whisper","language":"english","started_at":"<ISO 8601>"}` | once, before audio (optional — defaults apply) |
+| binary | 16 kHz, mono, 16-bit little-endian PCM | continuously |
+| text  | `{"type":"stop"}` | to flush and close cleanly |
+
+The server replies with text (JSON) frames, each tagged with a `type`:
+
+| `type` | Meaning |
+|--------|---------|
+| `ready` | session created; reports `model`, `language`, `timestamp_source` |
+| `transcript` | an utterance's text, for visibility (`text`, `start`) |
+| `event` | one recognized event — **same shape as a `/events` item** |
+| `error` | a non-fatal per-stage failure (`stage`, `detail`) |
+
+An `event` frame:
+
+```json
+{ "type": "event", "event": "stop_game", "start": 7.35, "end": 8.51,
+  "absolute_start": "2026-06-22T13:27:24.986+05:30",
+  "absolute_end":   "2026-06-22T13:27:25.146+05:30",
+  "timestamp_source": "stream_start_estimate" }
+```
+
+### Timestamps (same model as `/events`)
+
+Every event carries clip-relative `start`/`end` **and** real-world
+`absolute_start`/`absolute_end`, rendered in `DEFAULT_TIMEZONE` exactly like
+`/events`. Because there is no media file to `ffprobe`, the anchor is resolved by
+`resolve_stream_start` (the streaming sibling of `resolve_clip_start`):
+
+| `timestamp_source` | Meaning |
+|--------------------|---------|
+| `recording_metadata` | the client sent a `started_at` (ISO 8601) in its `start` frame — used as the recording-start anchor. Offset honoured; a naive value is read in `DEFAULT_TIMEZONE`. |
+| `stream_start_estimate` | no `started_at` — anchored to **when the stream connected**, in the configured timezone. The live counterpart of `/events`' `upload_time_estimate`. |
+
+`start`/`end` are seconds from the **start of the session**, so they line up
+with game clocks, recordings, and replay systems.
+
+### Running it
+
+Start the server as usual (`python main.py`), then run the bundled microphone
+client from the project venv in a second terminal:
+
+```bash
+python client/live_mic.py --language english
+# options: --host/--port or --uri, --model, --device <name|index>,
+#          --block-ms, --started-at "<ISO 8601>"
+```
+
+It captures the mic at 16 kHz mono, streams it to `ws://localhost:8000/events/live`,
+and prints transcripts and events as they arrive. Press Ctrl+C to stop. The
+client is a deliberately thin, standalone sender — the same wire protocol can be
+driven later by a browser, an Android app, or dedicated hardware without
+changing the server.
+
+### Swapping the streaming backend
+
+`LiveEventSession` depends on a small `StreamingTranscriber` protocol
+(`transcription/streaming.py`), not on Faster-Whisper directly — anything with a
+`transcribe_array(audio, sample_rate, language)` method satisfies it. A future
+Deepgram/Cartesia *streaming* client can be registered there and selected via the
+`model` field with no changes to the session layer.
+
 ## Adding a new model
 
 1. Place the model weights under `./model/<your-model>`.
@@ -705,8 +874,10 @@ the Audio Spectrogram Transformer) behind the same `detect()` interface.
 
 - Whisper expects 16 kHz mono audio. `librosa` / `soundfile` (in
   `requirements.txt`) let the pipeline resample arbitrary uploads automatically.
-  The whistle detector resamples to 22.05 kHz so it can see the 2–5 kHz band;
-  the VAD runs at 16 kHz.
+  For file uploads the whistle detector resamples to 22.05 kHz so it can see the
+  2–5 kHz band; on the **live** stream it analyzes the 16 kHz audio directly
+  (the whistle band sits well under the 16 kHz Nyquist, so no resample is
+  needed). The VAD runs at 16 kHz.
 - Models load lazily on first use and stay cached in memory for subsequent
   requests. The whistle detector has no weights, so it is ready immediately;
   the Silero VAD model is tiny and bundled, loaded lazily on first use and then
@@ -719,4 +890,9 @@ the Audio Spectrogram Transformer) behind the same `detect()` interface.
 - Local Whisper runs on CPU or GPU via `WHISPER_DEVICE` (see
   [Whisper compute device](#whisper-compute-device-cpu--gpu)) and transcribes in
   30 s windows so long clips don't trigger long-form hallucination loops.
+- The **live** endpoint uses Faster-Whisper, configured separately via
+  `FASTER_WHISPER_MODEL` / `FASTER_WHISPER_DEVICE` (see
+  [Faster-Whisper](#faster-whisper-the-live-eventslive-model)). It is independent
+  of the file-based transcriber registry, so `/transcribe` and friends are
+  unaffected.
 ```

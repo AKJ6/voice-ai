@@ -6,6 +6,10 @@ torch
 soundfile
 librosa
 silero-vad
+faster-whisper
 numpy
 requests
 python-dotenv
+# live mic client + websocket transport (transcription/live.py, client/live_mic.py)
+sounddevice
+websockets
