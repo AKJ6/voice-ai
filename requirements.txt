@@ -13,3 +13,5 @@ python-dotenv
 # live mic client + websocket transport (transcription/live.py, client/live_mic.py)
 sounddevice
 websockets
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
