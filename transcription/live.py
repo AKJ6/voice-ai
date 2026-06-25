@@ -94,8 +94,13 @@ class LiveEventSession:
     ):
         # -- collaborators (all injected; session depends on interfaces) --------
         self.transcriber = transcriber            # StreamingTranscriber
-        self.detector = detector                  # WhistleDetector (.detect_array)
+        self.detector = detector                  # WhistleDetector (.detect_array) or None
         self._emit = emit                         # async callable(message: dict)
+
+        # Whistle detection is optional: a None detector (set via the
+        # WHISTLE_LIVE .env toggle in main.py) disables the whole whistle path —
+        # no whistle buffering, no worker, no events.
+        self._whistle_enabled = detector is not None
 
         # -- config -------------------------------------------------------------
         self.sample_rate = sample_rate
@@ -151,11 +156,14 @@ class LiveEventSession:
 
     # -- lifecycle -------------------------------------------------------------
     async def start(self) -> None:
-        """Spin up the transcription and whistle worker tasks."""
+        """Spin up the transcription and (if enabled) whistle worker tasks."""
         self._tasks = [
             asyncio.create_task(self._transcribe_worker(), name="live-transcribe"),
-            asyncio.create_task(self._whistle_worker(), name="live-whistle"),
         ]
+        if self._whistle_enabled:
+            self._tasks.append(
+                asyncio.create_task(self._whistle_worker(), name="live-whistle")
+            )
 
     async def stop(self) -> None:
         """Finalize any audio still in flight, drain workers, and shut down."""
@@ -168,13 +176,14 @@ class LiveEventSession:
         buffer_end = self._audio_offset + len(self._audio)
         if self._in_speech and buffer_end > self._utt_start_idx:
             self._finalize_utterance(buffer_end)
-        if self._whistle_pending.size:
+        if self._whistle_enabled and self._whistle_pending.size:
             self._enqueue_whistle(self._whistle_pending, self._whistle_base)
             self._whistle_pending = np.empty(0, dtype=np.float32)
 
         # Sentinel each worker so it drains its queue then exits.
         await self._utt_q.put(None)
-        await self._whistle_q.put(None)
+        if self._whistle_enabled:
+            await self._whistle_q.put(None)
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
@@ -194,8 +203,9 @@ class LiveEventSession:
     def _ingest(self, samples: np.ndarray) -> None:
         # Append to the master buffer (utterance path).
         self._audio = np.concatenate([self._audio, samples])
-        # Feed the independent whistle path.
-        self._whistle_pending = np.concatenate([self._whistle_pending, samples])
+        # Feed the independent whistle path (only when whistle detection is on).
+        if self._whistle_enabled:
+            self._whistle_pending = np.concatenate([self._whistle_pending, samples])
 
         # Drive VAD in exact 512-sample windows; carry the remainder over.
         self._vad_residual = np.concatenate([self._vad_residual, samples])
@@ -222,7 +232,8 @@ class LiveEventSession:
             self._trim_to(buffer_end - self.preroll_samples)
 
         # Emit whistle windows on their own cadence, independent of speech state.
-        self._drain_whistle_windows()
+        if self._whistle_enabled:
+            self._drain_whistle_windows()
 
     def _on_speech_start(self, start_idx: int) -> None:
         self._in_speech = True

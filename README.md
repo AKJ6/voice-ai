@@ -248,6 +248,33 @@ with `FASTER_WHISPER_COMPUTE_TYPE` (e.g. `int8_float16`) if needed.
 > CUDA on the next start. An unrecognized device value (e.g. a typo) logs a
 > warning and is treated as `auto` rather than silently using the CPU.
 
+### Toggling whistle detection per endpoint
+
+Whistle detection runs on four endpoints — `/detect`, `/analyze`, `/events`, and
+`/events/live`. Each can be **turned on or off independently** from `.env`, with
+no code change. All four default to **on**; set a flag to a falsy value to skip
+whistle detection on that endpoint only:
+
+```dotenv
+# on | off  (also accepts true/false, 1/0, yes/no — default: on)
+WHISTLE_DETECT="on"     # POST /detect
+WHISTLE_ANALYZE="on"    # POST /analyze
+WHISTLE_EVENTS="on"     # POST /events
+WHISTLE_LIVE="on"       # WS   /events/live
+```
+
+| Flag | Endpoint | When `off` |
+|------|----------|------------|
+| `WHISTLE_DETECT`  | `POST /detect`       | returns an empty result marked `"disabled"` (the detector is the whole endpoint) |
+| `WHISTLE_ANALYZE` | `POST /analyze`      | transcription still runs; `whistle` is `{"disabled": "whistle detection disabled"}` |
+| `WHISTLE_EVENTS`  | `POST /events`       | the timeline contains **no** `whistle` events — spoken commands only |
+| `WHISTLE_LIVE`    | `WS /events/live`    | the live whistle worker is never started; only command events stream back |
+
+When a flag is `off` the detector for that endpoint is **never loaded or run**
+(no FFT pass, no extra worker thread) — so it's also a way to shed work when you
+only care about speech. Flags are read at startup, so restart the server after
+editing `.env`. An unset or unrecognized value falls back to **on**.
+
 ## Running
 
 Run it directly — this serves on **port 8000** (host `0.0.0.0`, reload on):
@@ -511,6 +538,11 @@ If detection is too sensitive or not sensitive enough, tune the thresholds in
 band, `min_duration_s`, `peak_to_floor` (how far above the noise floor the tone
 must rise), and `dominance`.
 
+To disable this endpoint entirely, set `WHISTLE_DETECT=off` in `.env` (see
+[Toggling whistle detection per endpoint](#toggling-whistle-detection-per-endpoint));
+it then returns `{"detector": "...", "whistle": false, "count": 0, "events": [],
+"disabled": "whistle detection disabled"}`.
+
 ## Transcribe and detect together — `POST /analyze`
 
 Runs the speech-to-text model(s) **and** the whistle detector on the *same*
@@ -579,6 +611,11 @@ still return and the failing side reports an `error` field.
 This is the typical referee flow: the **whistle event** marks *when* play was
 stopped, and the **transcription segments** capture the call that followed —
 each with its own timestamp.
+
+Set `WHISTLE_ANALYZE=off` in `.env` to skip whistle detection here (see
+[Toggling whistle detection per endpoint](#toggling-whistle-detection-per-endpoint)):
+transcription still runs, and `whistle` comes back as
+`{"disabled": "whistle detection disabled"}`.
 
 ## Game-event timeline — `POST /events`
 
@@ -671,6 +708,11 @@ matching regex wins). On a hit it emits one event with the `event` name and a
 timestamps. The same VAD gate applies: a silent clip skips transcription (empty
 `transcript`) but the whistle detector still runs.
 
+Set `WHISTLE_EVENTS=off` in `.env` to drop whistle detection here (see
+[Toggling whistle detection per endpoint](#toggling-whistle-detection-per-endpoint));
+the timeline then holds **only** the spoken-command events — no `whistle`
+entries — and `whistle_error` stays `null`.
+
 **Per-command timestamps (Whisper only).** A `whisper` segment is a coarse
 30 s VAD window that can hold *several* commands, so tagging every command with
 the whole window's span would be wrong. For `model=whisper`, the event's
@@ -746,7 +788,9 @@ mic (client)  ──16 kHz mono PCM frames──►  WS /events/live  ──► 
   regex matcher.
 - **Whistle runs in parallel, independent of VAD.** Whistles read as *non-speech*,
   so the detector observes the continuous stream on its own cadence rather than
-  being gated by speech detection.
+  being gated by speech detection. It can be turned off with `WHISTLE_LIVE=off`
+  in `.env` (see [Toggling whistle detection per endpoint](#toggling-whistle-detection-per-endpoint)) —
+  the whistle worker is then never started and only command events stream back.
 - **Dedup / cooldown.** An identical event is suppressed if it repeats within a
   short cooldown window (default ~1 s), smoothing over duplicate/overlapping
   detections.
