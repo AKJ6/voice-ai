@@ -48,6 +48,10 @@ _CREATION_TAGS = ("creation_time",)
 SOURCE_RECORDING = "recording_metadata"
 SOURCE_CREATION = "creation_metadata"
 SOURCE_UPLOAD_ESTIMATE = "upload_time_estimate"
+# Live-stream anchor was not supplied by the client, so it's the moment the
+# stream connected (in the configured timezone) — the streaming counterpart of
+# SOURCE_UPLOAD_ESTIMATE.
+SOURCE_STREAM_ESTIMATE = "stream_start_estimate"
 
 # Matches a trailing numeric UTC offset without a colon (e.g. ``+0000``) so it
 # can be normalised to ``+00:00`` for parsing.
@@ -202,6 +206,35 @@ def resolve_clip_start(
     if duration is not None:
         start = request_received_time - timedelta(seconds=duration)
     return start.astimezone(timezone.utc), SOURCE_UPLOAD_ESTIMATE
+
+
+def resolve_stream_start(
+    started_at: "str | datetime | None",
+    request_received_time: datetime,
+) -> tuple[datetime, str]:
+    """Resolve a *live stream's* real-world start time and its source.
+
+    The streaming counterpart of :func:`resolve_clip_start`. A live WebSocket has
+    no media file to ``ffprobe``, so the "recording metadata" is whatever start
+    timestamp the client chooses to send (analogous to a camera's recorded-at
+    tag): if present and parseable it wins (``SOURCE_RECORDING``). Otherwise the
+    stream is anchored to when it connected — ``request_received_time``, captured
+    in the configured :func:`default_timezone` — and reported as
+    ``SOURCE_STREAM_ESTIMATE``.
+
+    Either way every per-event ``absolute_*`` time is rendered in
+    ``DEFAULT_TIMEZONE`` by :func:`annotate_absolute`/:func:`to_iso`, exactly as
+    ``/events`` does — so live and batch timestamps are identical in shape and
+    zone. ``started_at`` accepts an ISO 8601 string (offset honoured; naive values
+    interpreted in ``DEFAULT_TIMEZONE``) or a ``datetime``.
+    """
+    if started_at is not None:
+        dt = started_at if isinstance(started_at, datetime) else _parse_dt(started_at)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=default_timezone())
+            return dt.astimezone(timezone.utc), SOURCE_RECORDING
+    return request_received_time.astimezone(timezone.utc), SOURCE_STREAM_ESTIMATE
 
 
 def to_iso(dt: datetime) -> str:

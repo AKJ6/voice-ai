@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 from contextlib import contextmanager
@@ -9,7 +10,15 @@ HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 
 from transcription import registry
@@ -17,12 +26,46 @@ from transcription.clip_timing import (
     annotate_absolute,
     default_timezone,
     resolve_clip_start,
+    resolve_stream_start,
 )
 from transcription.events import build_timeline
+from transcription.live import LiveEventSession
+from transcription.streaming import (
+    DEFAULT_STREAMING_MODEL,
+    get_streaming_transcriber,
+)
 from transcription.vad import speech_span
 
 # Load .env so cloud transcribers (e.g. Cartesia) can read their API keys.
 load_dotenv()
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    """Read a boolean toggle from the environment.
+
+    Truthy: ``1/true/yes/on``; falsy: ``0/false/no/off`` (case-insensitive).
+    An unset or unrecognized value falls back to ``default``.
+    """
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+# Whistle detection can be turned on/off per endpoint via .env (default: on).
+# Set e.g. WHISTLE_ANALYZE=false to skip whistle detection on /analyze only.
+WHISTLE_DETECT_ENABLED = _env_flag("WHISTLE_DETECT", True)
+WHISTLE_ANALYZE_ENABLED = _env_flag("WHISTLE_ANALYZE", True)
+WHISTLE_EVENTS_ENABLED = _env_flag("WHISTLE_EVENTS", True)
+WHISTLE_LIVE_ENABLED = _env_flag("WHISTLE_LIVE", True)
+
+# Returned in place of a whistle result when detection is disabled for an endpoint.
+WHISTLE_DISABLED_MSG = "whistle detection disabled"
 
 app = FastAPI(title="Voice AI — Speech to Text & Sound Detection", version="1.1.0")
 
@@ -137,7 +180,19 @@ async def detect(
     Returns the detected events with timestamps, e.g.
     ``{"detector": "whistle", "whistle": true, "count": 1,
        "events": [{"start": 1.2, "end": 1.7, "duration": 0.5, "confidence": 0.9}]}``.
+
+    Whistle detection can be disabled for this endpoint with ``WHISTLE_DETECT=false``
+    in ``.env``; the call then returns an empty result marked ``disabled``.
     """
+    if not WHISTLE_DETECT_ENABLED:
+        return {
+            "detector": detector,
+            "whistle": False,
+            "count": 0,
+            "events": [],
+            "disabled": WHISTLE_DISABLED_MSG,
+        }
+
     try:
         det = registry.get_detector(detector)
     except KeyError:
@@ -190,13 +245,20 @@ async def analyze(
                 status_code=404,
                 detail=f"Unknown model '{name}'. Available: {registry.available_models()}",
             )
-    try:
-        det = registry.get_detector(detector)
-    except KeyError:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
-        )
+
+    # Whistle detection is opt-out per endpoint via .env (WHISTLE_ANALYZE=false).
+    # When disabled, the detector is never resolved or run.
+    det = None
+    if WHISTLE_ANALYZE_ENABLED:
+        try:
+            det = registry.get_detector(detector)
+        except KeyError:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
+            )
+
+    disabled_whistle = {"disabled": WHISTLE_DISABLED_MSG}
 
     data = await file.read()
     with _saved_upload(file, data) as tmp_path:
@@ -204,7 +266,11 @@ async def analyze(
         # transcription model/API (no GPU inference, no paid cloud calls) — only
         # the whistle detector runs, since a whistle is a non-speech sound.
         if speech_span(tmp_path) is None:
-            whistle, w_err = await _run_safely(det.detect, tmp_path)
+            if det is not None:
+                whistle, w_err = await _run_safely(det.detect, tmp_path)
+                whistle_out = whistle if w_err is None else {"error": w_err}
+            else:
+                whistle_out = disabled_whistle
             transcriptions = {
                 name: {"text": "", "segments": [], "skipped": "no speech detected"}
                 for name in transcribers
@@ -214,20 +280,23 @@ async def analyze(
                 "detector": detector,
                 "language": language,
                 "transcriptions": transcriptions,
-                "whistle": whistle if w_err is None else {"error": w_err},
+                "whistle": whistle_out,
             }
 
-        # Speech present: every transcriber and the detector are kicked off
-        # together and run in parallel worker threads.
-        results = await asyncio.gather(
-            *(
-                _run_safely(t.transcribe_segments, tmp_path, language)
-                for t in transcribers.values()
-            ),
-            _run_safely(det.detect, tmp_path),
-        )
+        # Speech present: every transcriber (and the detector, if enabled) are
+        # kicked off together and run in parallel worker threads.
+        transcribe_tasks = [
+            _run_safely(t.transcribe_segments, tmp_path, language)
+            for t in transcribers.values()
+        ]
+        if det is not None:
+            results = await asyncio.gather(*transcribe_tasks, _run_safely(det.detect, tmp_path))
+            *transcription_results, (whistle, w_err) = results
+            whistle_out = whistle if w_err is None else {"error": w_err}
+        else:
+            transcription_results = await asyncio.gather(*transcribe_tasks)
+            whistle_out = disabled_whistle
 
-    *transcription_results, (whistle, w_err) = results
     transcriptions = {
         name: (res if err is None else {"error": err})
         for name, (res, err) in zip(transcribers, transcription_results)
@@ -238,7 +307,7 @@ async def analyze(
         "detector": detector,
         "language": language,
         "transcriptions": transcriptions,
-        "whistle": whistle if w_err is None else {"error": w_err},
+        "whistle": whistle_out,
     }
 
 
@@ -282,13 +351,18 @@ async def events(
             status_code=404,
             detail=f"Unknown model '{model}'. Available: {registry.available_models()}",
         )
-    try:
-        det = registry.get_detector(detector)
-    except KeyError:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
-        )
+
+    # Whistle detection is opt-out per endpoint via .env (WHISTLE_EVENTS=false).
+    # When disabled, no whistle events are merged into the timeline.
+    det = None
+    if WHISTLE_EVENTS_ENABLED:
+        try:
+            det = registry.get_detector(detector)
+        except KeyError:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Unknown detector '{detector}'. Available: {registry.available_detectors()}",
+            )
 
     # Stamp when the request arrived — the basis for the upload-time estimate if
     # the upload carries no recording/creation metadata of its own. Captured in
@@ -302,13 +376,22 @@ async def events(
         # whistle is a non-speech sound, so it isn't gated.
         if speech_span(tmp_path) is None:
             seg_result, seg_err = {"text": "", "segments": []}, None
-            whistle, w_err = await _run_safely(det.detect, tmp_path)
-        else:
+            if det is not None:
+                whistle, w_err = await _run_safely(det.detect, tmp_path)
+            else:
+                whistle, w_err = None, None
+        elif det is not None:
             # Speech present: transcription and whistle detection run in parallel.
             (seg_result, seg_err), (whistle, w_err) = await asyncio.gather(
                 _run_safely(transcriber.transcribe_segments, tmp_path, language),
                 _run_safely(det.detect, tmp_path),
             )
+        else:
+            # Whistle detection disabled — transcription only.
+            seg_result, seg_err = await _run_safely(
+                transcriber.transcribe_segments, tmp_path, language
+            )
+            whistle, w_err = None, None
 
         # Anchor the clip on a real-world clock while the temp file still exists
         # (ffprobe reads its metadata). Resolved here, applied to the timeline below.
@@ -344,6 +427,147 @@ async def events(
         "transcription_error": seg_err,
         "whistle_error": w_err,
     }
+
+
+@app.websocket("/events/live")
+async def events_live(websocket: WebSocket):
+    """Live, near-real-time ``/events`` over a WebSocket.
+
+    The client streams microphone audio and receives recognized events as they
+    happen, using the **same** command/whistle detection pipeline as ``POST
+    /events`` (regx.json + build_timeline). See ``transcription/live.py``.
+
+    Protocol — the client sends:
+      * an optional opening **text** frame ``{"type":"start", "model":...,
+        "language":...}`` to pick the streaming model (see GET /models) and a
+        language hint. Sent before audio; omit to accept the defaults.
+      * **binary** frames of 16 kHz, mono, 16-bit little-endian PCM audio.
+      * an optional ``{"type":"stop"}`` text frame to flush and close cleanly.
+
+    The server sends back **text** frames, each a JSON object with a ``type``:
+      * ``{"type":"ready", ...}``       — session created, audio accepted now.
+      * ``{"type":"transcript", ...}``  — an utterance's text (for visibility).
+      * ``{"type":"event", ...}``       — one recognized event, identical in shape
+        to a ``/events`` item (``event``/``start``/``end`` + ``absolute_*``);
+        ``start``/``end`` are seconds from the **start of the session**.
+      * ``{"type":"error", ...}``       — a non-fatal per-stage failure.
+
+    This handler is intentionally thin — transport only. All buffering, VAD,
+    endpointing, transcription and event generation live in ``LiveEventSession``.
+    """
+    await websocket.accept()
+
+    # One websocket, two worker tasks emitting concurrently — serialize sends so
+    # frames never interleave.
+    send_lock = asyncio.Lock()
+
+    async def emit(message: dict) -> None:
+        async with send_lock:
+            try:
+                await websocket.send_json(message)
+            except Exception:  # noqa: BLE001 — peer gone mid-send; stop loop handles it
+                pass
+
+    # When the stream connected — the basis for absolute event timestamps if the
+    # client doesn't supply its own start time. Captured in DEFAULT_TIMEZONE,
+    # exactly like /events stamps request_received_time.
+    request_received_time = datetime.now(default_timezone())
+
+    session: LiveEventSession | None = None
+
+    async def ensure_session(
+        model: str, language: str | None, started_at: str | None
+    ) -> LiveEventSession | None:
+        try:
+            transcriber = get_streaming_transcriber(model)
+        except KeyError:
+            await emit(
+                {
+                    "type": "error",
+                    "stage": "start",
+                    "detail": f"Unknown streaming model '{model}'.",
+                }
+            )
+            return None
+        # Whistle detection is opt-out for the live stream via .env
+        # (WHISTLE_LIVE=false); a None detector tells the session to skip it.
+        detector = (
+            registry.get_detector(registry.DEFAULT_DETECTOR)
+            if WHISTLE_LIVE_ENABLED
+            else None
+        )
+        # Anchor the session clock the same way /events anchors a clip: a
+        # client-supplied start time acts as recording metadata; otherwise fall
+        # back to the connect time in the configured timezone.
+        session_start, source = resolve_stream_start(started_at, request_received_time)
+        sess = LiveEventSession(
+            transcriber,
+            detector,
+            emit,
+            language=language,
+            session_start=session_start,
+            timestamp_source=source,
+        )
+        await sess.start()
+        await emit(
+            {
+                "type": "ready",
+                "model": model,
+                "language": language,
+                "timestamp_source": source,
+            }
+        )
+        return sess
+
+    model = DEFAULT_STREAMING_MODEL
+    language = None
+    started_at: str | None = None
+    try:
+        while True:
+            msg = await websocket.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+
+            data = msg.get("bytes")
+            if data is not None:
+                # Lazily create the session on first audio if no start frame came.
+                if session is None:
+                    session = await ensure_session(model, language, started_at)
+                    if session is None:
+                        break
+                session.feed(data)
+                continue
+
+            text = msg.get("text")
+            if text is None:
+                continue
+            # Control frame.
+            try:
+                ctrl = json.loads(text)
+            except (ValueError, TypeError):
+                continue
+            kind = ctrl.get("type")
+            if kind == "start":
+                model = ctrl.get("model") or model
+                language = ctrl.get("language", language)
+                # Optional client-supplied recording start (ISO 8601) — the live
+                # analogue of /events recording metadata.
+                started_at = ctrl.get("started_at", started_at)
+                if session is None:
+                    session = await ensure_session(model, language, started_at)
+                    if session is None:
+                        break
+            elif kind == "stop":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if session is not None:
+            await session.stop()
+        try:
+            await websocket.close()
+        except Exception:  # noqa: BLE001 — already closed
+            pass
 
 
 if __name__ == "__main__":
