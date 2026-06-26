@@ -18,7 +18,7 @@
     "\\bplay\\s+the\\s+game\\b",
     "\\bplay\\s+game\\b",
     "\\bgame\\s+start\\b",
-    "\\bstart\\b.*\\bgame\\b"
+    "\\bstart\\b(?:(?!\\bstart\\b|\\bstop\\b).)*?\\bgame\\b"
   ],
   "stop_game_patterns": [
     "\\bstop\\s+the\\s+game\\b",
@@ -39,7 +39,7 @@
     "\\bterminate\\s+the\\s+game\\b",
     "\\bexit\\s+the\\s+game\\b",
     "\\bgame\\s+over\\b",
-    "\\bstop\\b.*\\bgame\\b"
+    "\\bstop\\b(?:(?!\\bstop\\b|\\bstart\\b).)*?\\bgame\\b"
   ],
   "foul_patterns": [
     "\\bfoul\\b",
@@ -57,8 +57,8 @@
     "\\bshooting\\s+foul\\b",
     "\\boffensive\\s+foul\\b",
     "\\bdefensive\\s+foul\\b",
-    "\\bthat\\b.*\\bfoul\\b",
-    "\\bcount\\b.*\\bfoul\\b"
+    "\\bthat\\b(?:(?!\\bthat\\b|\\bcount\\b).)*?\\bfoul\\b",
+    "\\bcount\\b(?:(?!\\bcount\\b|\\bthat\\b).)*?\\bfoul\\b"
   ],
   "dont_count_basket_patterns": [
     "\\bdon't\\s+count\\s+the\\s+basket\\b",
@@ -80,10 +80,10 @@
     "\\bthat\\s+shot\\s+does\\s+not\\s+count\\b",
     "\\bcancel\\s+the\\s+basket\\b",
     "\\bremove\\s+the\\s+basket\\b",
-    "\\bdon't\\s+count\\b.*\\bbasket\\b",
-    "\\bdon't\\s+count\\b.*\\bshot\\b",
-    "\\bdo\\s+not\\s+count\\b.*\\bbasket\\b",
-    "\\bdo\\s+not\\s+count\\b.*\\bshot\\b"
+    "\\bdon't\\s+count\\b(?:(?!\\bdon't\\b|\\bdo\\s+not\\b).)*?\\bbasket\\b",
+    "\\bdon't\\s+count\\b(?:(?!\\bdon't\\b|\\bdo\\s+not\\b).)*?\\bshot\\b",
+    "\\bdo\\s+not\\s+count\\b(?:(?!\\bdon't\\b|\\bdo\\s+not\\b).)*?\\bbasket\\b",
+    "\\bdo\\s+not\\s+count\\b(?:(?!\\bdon't\\b|\\bdo\\s+not\\b).)*?\\bshot\\b"
   ],
   "shot_detected_patterns": [
     "\\bthat's\\s+a\\s+point\\b",
@@ -108,8 +108,8 @@
     "\\bcount\\s+that\\s+shot\\b",
     "\\bcount\\s+the\\s+basket\\b",
     "\\bcount\\s+that\\s+basket\\b",
-    "\\bthat's\\b.*\\b(point|basket|shot)\\b",
-    "\\bit's\\b.*\\b(point|basket|shot)\\b"
+    "\\bthat's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\b(point|basket|shot)\\b",
+    "\\bit's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\b(point|basket|shot)\\b"
   ],
   "steal_patterns": [
     "\\bsteal\\b",
@@ -122,8 +122,8 @@
     "\\bwhat\\s+a\\s+steal\\b",
     "\\bstole\\s+the\\s+ball\\b",
     "\\bball\\s+stolen\\b",
-    "\\bthat's\\b.*\\bsteal\\b",
-    "\\bit's\\b.*\\bsteal\\b"
+    "\\bthat's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\bsteal\\b",
+    "\\bit's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\bsteal\\b"
   ],
   "assist_patterns": [
     "\\bassist\\b",
@@ -137,8 +137,8 @@
     "\\bcredited\\s+with\\s+an\\s+assist\\b",
     "\\bcount\\s+the\\s+assist\\b",
     "\\bcount\\s+that\\s+assist\\b",
-    "\\bthat's\\b.*\\bassist\\b",
-    "\\bit's\\b.*\\bassist\\b"
+    "\\bthat's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\bassist\\b",
+    "\\bit's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\bassist\\b"
   ],
   "rebound_patterns": [
     "\\brebound\\b",
@@ -161,8 +161,8 @@
     "\\brebounded\\s+the\\s+ball\\b",
     "\\bboard\\b",
     "\\bboards\\b",
-    "\\bthat's\\b.*\\brebound\\b",
-    "\\bit's\\b.*\\brebound\\b"
+    "\\bthat's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\brebound\\b",
+    "\\bit's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\brebound\\b"
   ],
   "miss_patterns": [
     "\\bmiss\\b",
@@ -175,7 +175,7 @@
     "\\bwhat\\s+a\\s+miss\\b",
     "\\bbig\\s+miss\\b",
     "\\bclean\\s+miss\\b",
-    "\\bthat's\\b.*\\bmiss\\b",
-    "\\bit's\\b.*\\bmiss\\b"
+    "\\bthat's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\bmiss\\b",
+    "\\bit's\\b(?:(?!\\bthat's\\b|\\bthat\\s+is\\b|\\bit's\\b|\\bit\\s+is\\b).)*?\\bmiss\\b"
   ]
 }
